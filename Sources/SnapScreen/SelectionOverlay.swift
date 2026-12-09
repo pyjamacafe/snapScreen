@@ -25,6 +25,7 @@ final class SelectionOverlayController {
     private var completion: ((SelectionOverlayOutcome) -> Void)?
 
     private var toolbar: SelectionActionToolbar?
+    private var resolutionBar: SelectionResolutionBar?
 
     private(set) var includeShadow: Bool = false
 
@@ -88,6 +89,12 @@ final class SelectionOverlayController {
         actionToolbar.isShadowEnabled = includeShadow
         self.toolbar = actionToolbar
 
+        self.resolutionBar = SelectionResolutionBar(
+            onCommitWidth: { [weak self] widthPx in self?.applyEditedWidthPixels(widthPx) },
+            onCommitHeight: { [weak self] heightPx in self?.applyEditedHeightPixels(heightPx) },
+            onToggleLock: { [weak self] in self?.toggleAspectRatioLock() }
+        )
+
         installMonitors()
 
         // Activate our accessory app so Esc/Enter/Arrow/Option/Space keys go cleanly to our overlay
@@ -117,12 +124,20 @@ final class SelectionOverlayController {
         refreshAllViews()
     }
 
+    func toggleAspectRatioLock() {
+        selectionModel.toggleAspectRatioLock()
+        updateControlsVisibilityAndPositions()
+        refreshAllViews()
+    }
+
     func confirmCopy() {
+        resolutionBar?.finishEditing(commit: true)
         guard let rect = selectionModel.confirmSelection() else { return }
         finish(with: .copyToClipboard(rect, includeShadow: includeShadow))
     }
 
     func confirmSave() {
+        resolutionBar?.finishEditing(commit: true)
         guard let rect = selectionModel.confirmSelection() else { return }
         finish(with: .saveToFile(rect, includeShadow: includeShadow))
     }
@@ -131,6 +146,10 @@ final class SelectionOverlayController {
 
     var phase: SelectionPhase {
         selectionModel.phase
+    }
+
+    var isAspectRatioLocked: Bool {
+        selectionModel.isAspectRatioLocked
     }
 
     var activeSelectionGlobalRect: CGRect? {
@@ -171,6 +190,7 @@ final class SelectionOverlayController {
         modifierFlags: NSEvent.ModifierFlags,
         clickCount: Int
     ) {
+        resolutionBar?.finishEditing(commit: true)
         currentMouseGlobal = globalPoint
         isShiftPressed = modifierFlags.contains(.shift)
 
@@ -188,7 +208,7 @@ final class SelectionOverlayController {
             hoveredWindowRect: targetWindow?.frameAppKit,
             shiftPressed: isShiftPressed
         )
-        updateToolbarVisibilityAndPosition()
+        updateControlsVisibilityAndPositions()
         updateCursorForCurrentHover()
         refreshAllViews()
     }
@@ -214,7 +234,7 @@ final class SelectionOverlayController {
             spacePressed: isSpacePressed
         )
         selectionModel.endInteraction()
-        updateToolbarVisibilityAndPosition()
+        updateControlsVisibilityAndPositions()
         updateCursorForCurrentHover()
         refreshAllViews()
     }
@@ -224,14 +244,8 @@ final class SelectionOverlayController {
     }
 
     func updateCursorForCurrentHover() {
-        if let toolbar, !toolbar.isHidden, let toolbarWindow = toolbar.window {
-            let localInToolbar = toolbar.convert(
-                toolbarWindow.convertPoint(fromScreen: currentMouseGlobal),
-                from: nil
-            )
-            if toolbar.bounds.contains(localInToolbar) {
-                return
-            }
+        if isPointInsideFloatingControl(toolbar) || isPointInsideFloatingControl(resolutionBar) {
+            return
         }
 
         switch selectionModel.phase {
@@ -253,7 +267,74 @@ final class SelectionOverlayController {
         }
     }
 
+    func pixelDimensions(for globalSelection: CGRect) -> (width: Int, height: Int) {
+        let scale = displayScale(for: globalSelection)
+        let w = max(1, Int((globalSelection.width * scale).rounded()))
+        let h = max(1, Int((globalSelection.height * scale).rounded()))
+        return (w, h)
+    }
+
     // MARK: - Private
+
+    private func isPointInsideFloatingControl(_ control: NSView?) -> Bool {
+        guard let control, !control.isHidden, let controlWindow = control.window else {
+            return false
+        }
+        let local = control.convert(
+            controlWindow.convertPoint(fromScreen: currentMouseGlobal),
+            from: nil
+        )
+        return control.bounds.contains(local)
+    }
+
+    private func displayScale(for globalRect: CGRect) -> CGFloat {
+        let topLeftProbe = CGPoint(x: globalRect.minX + 1, y: globalRect.maxY - 1)
+        if let screen = screenContaining(point: topLeftProbe),
+           let displayID = Self.displayID(for: screen),
+           let snapshot = snapshotsByDisplayID[displayID] {
+            return max(1.0, snapshot.scale)
+        }
+        if let snapshot = snapshotsByDisplayID.values.first(where: { $0.frameAppKit.intersects(globalRect) }) {
+            return max(1.0, snapshot.scale)
+        }
+        if let screen = screenContaining(point: topLeftProbe) ?? NSScreen.main {
+            return max(1.0, screen.backingScaleFactor)
+        }
+        return 1.0
+    }
+
+    private func clampBounds(for globalRect: CGRect) -> CGRect? {
+        let topLeftProbe = CGPoint(x: globalRect.minX + 1, y: globalRect.maxY - 1)
+        if let screen = screenContaining(point: topLeftProbe) {
+            return screen.frame
+        }
+        return NSScreen.screens.map(\.frame).reduce(nil) { partial, next in
+            partial.map { $0.union(next) } ?? next
+        }
+    }
+
+    private func applyEditedWidthPixels(_ widthPx: Int) {
+        guard let currentRect = selectionModel.selectionRect else { return }
+        let scale = displayScale(for: currentRect)
+        let widthPoints = CGFloat(widthPx) / scale
+        selectionModel.setWidth(widthPoints, within: clampBounds(for: currentRect))
+        updateControlsVisibilityAndPositions()
+        refreshAllViews()
+    }
+
+    private func applyEditedHeightPixels(_ heightPx: Int) {
+        guard let currentRect = selectionModel.selectionRect else { return }
+        let scale = displayScale(for: currentRect)
+        let heightPoints = CGFloat(heightPx) / scale
+        selectionModel.setHeight(heightPoints, within: clampBounds(for: currentRect))
+        updateControlsVisibilityAndPositions()
+        refreshAllViews()
+    }
+
+    private func updateControlsVisibilityAndPositions() {
+        updateToolbarVisibilityAndPosition()
+        updateResolutionBarVisibilityAndPosition()
+    }
 
     private func cursor(for handle: SelectionHandle) -> NSCursor {
         if #available(macOS 15.0, *) {
@@ -335,6 +416,66 @@ final class SelectionOverlayController {
         toolbar.isHidden = false
     }
 
+    private func updateResolutionBarVisibilityAndPosition() {
+        guard let resolutionBar else { return }
+
+        guard selectionModel.phase == .adjusting,
+              let globalSelection = selectionModel.selectionRect else {
+            resolutionBar.finishEditing(commit: false)
+            resolutionBar.isHidden = true
+            resolutionBar.removeFromSuperview()
+            return
+        }
+
+        let topLeftAnchor = CGPoint(x: globalSelection.minX + 1, y: globalSelection.maxY - 1)
+        guard let targetView = views.first(where: { $0.window?.frame.contains(topLeftAnchor) == true })
+            ?? views.first(where: { $0.window?.frame.intersects(globalSelection) == true }),
+              let window = targetView.window else {
+            resolutionBar.isHidden = true
+            resolutionBar.removeFromSuperview()
+            return
+        }
+
+        let localSelection = window.convertFromScreen(globalSelection).intersection(targetView.bounds)
+        let barSize = SelectionResolutionBar.preferredSize
+        let margin: CGFloat = 8
+
+        var x = localSelection.minX
+        var y = localSelection.maxY + margin
+
+        // If too close to the top of the screen, nest cleanly inside the top-left corner.
+        if y + barSize.height > targetView.bounds.maxY - margin {
+            y = localSelection.maxY - barSize.height - margin
+            x = localSelection.minX + margin
+        }
+
+        x = max(
+            targetView.bounds.minX + margin,
+            min(targetView.bounds.maxX - barSize.width - margin, x)
+        )
+        y = max(
+            targetView.bounds.minY + margin,
+            min(targetView.bounds.maxY - barSize.height - margin, y)
+        )
+
+        if resolutionBar.superview !== targetView {
+            resolutionBar.removeFromSuperview()
+            targetView.addSubview(resolutionBar)
+        }
+
+        let dims = pixelDimensions(for: globalSelection)
+        resolutionBar.update(
+            widthPixels: dims.width,
+            heightPixels: dims.height,
+            isLocked: selectionModel.isAspectRatioLocked
+        )
+        resolutionBar.frame = NSRect(x: floor(x), y: floor(y), width: barSize.width, height: barSize.height)
+        resolutionBar.isHidden = false
+        if !window.isKeyWindow {
+            window.makeKey()
+        }
+    }
+
     private func installMonitors() {
         localEventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .keyUp, .flagsChanged]
@@ -366,6 +507,30 @@ final class SelectionOverlayController {
     }
 
     private func handleLocalKeyEvent(_ event: NSEvent) -> NSEvent? {
+        if let resolutionBar, resolutionBar.isEditingText {
+            switch event.type {
+            case .keyDown:
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if event.keyCode == 53 { // Escape exits field editing without closing overlay
+                    resolutionBar.finishEditing(commit: false)
+                    return nil
+                }
+                if event.keyCode == 36 || event.keyCode == 76 { // Enter commits edited size
+                    resolutionBar.finishEditing(commit: true)
+                    return nil
+                }
+                if event.keyCode == 48 { // Tab switches between width and height inputs
+                    resolutionBar.focusNextField(reverse: flags.contains(.shift))
+                    return nil
+                }
+                return event
+            case .keyUp, .flagsChanged:
+                return event
+            default:
+                return event
+            }
+        }
+
         switch event.type {
         case .keyDown:
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -416,7 +581,7 @@ final class SelectionOverlayController {
 
             // Arrow keys in adjusting mode: nudge position (or Option+Arrow to resize)
             if selectionModel.phase == .adjusting, handleArrowKey(event.keyCode, flags: flags) {
-                updateToolbarVisibilityAndPosition()
+                updateControlsVisibilityAndPositions()
                 refreshAllViews()
                 return nil
             }
@@ -517,6 +682,9 @@ final class SelectionOverlayController {
 
         toolbar?.removeFromSuperview()
         toolbar = nil
+        resolutionBar?.finishEditing(commit: false)
+        resolutionBar?.removeFromSuperview()
+        resolutionBar = nil
 
         let activePanels = panels
         panels = []
@@ -707,6 +875,8 @@ private final class SelectionOverlayView: NSView {
                 phase: controller.phase,
                 hoveredHandle: controller.hoveredHandle,
                 includeShadow: controller.includeShadow,
+                isAspectRatioLocked: controller.isAspectRatioLocked,
+                pixelDimensions: controller.pixelDimensions(for: globalSelection),
                 window: window
             )
         } else if let hoveredWindow = controller.hoveredWindow {
@@ -772,6 +942,8 @@ private final class SelectionOverlayView: NSView {
         phase: SelectionPhase,
         hoveredHandle: SelectionHandle?,
         includeShadow: Bool,
+        isAspectRatioLocked: Bool,
+        pixelDimensions: (width: Int, height: Int),
         window: NSWindow
     ) {
         let localRectRaw = window.convertFromScreen(globalSelection)
@@ -819,6 +991,83 @@ private final class SelectionOverlayView: NSView {
             }
         case .idle:
             break
+        }
+
+        // While actively dragging (creating/moving/resizing), render a live readout at the top-left vertex
+        // in the same spot where the editable SelectionResolutionBar appears upon release.
+        if phase != .adjusting {
+            let topLeftAnchor = CGPoint(x: globalSelection.minX + 1, y: globalSelection.maxY - 1)
+            let isOwnerScreen = window.frame.contains(topLeftAnchor)
+                || !NSScreen.screens.contains(where: { $0.frame.contains(topLeftAnchor) })
+            if isOwnerScreen {
+                drawLiveResolutionBadge(
+                    localSelection: clippedLocalRect,
+                    pixelDimensions: pixelDimensions,
+                    isLocked: isAspectRatioLocked
+                )
+            }
+        }
+    }
+
+    private func drawLiveResolutionBadge(
+        localSelection: CGRect,
+        pixelDimensions: (width: Int, height: Int),
+        isLocked: Bool
+    ) {
+        let label = "\(pixelDimensions.width) × \(pixelDimensions.height)"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let attributed = NSAttributedString(string: label, attributes: attributes)
+        let textSize = attributed.size()
+
+        let lockIconWidth: CGFloat = isLocked ? 16.0 : 0.0
+        let paddingX: CGFloat = 10.0
+        let badgeW = ceil(textSize.width) + paddingX * 2 + lockIconWidth
+        let badgeH: CGFloat = 26.0
+        let margin: CGFloat = 8.0
+
+        var badgeX = localSelection.minX
+        var badgeY = localSelection.maxY + margin
+
+        if badgeY + badgeH > bounds.maxY - margin {
+            badgeY = localSelection.maxY - badgeH - margin
+            badgeX = localSelection.minX + margin
+        }
+
+        badgeX = max(bounds.minX + margin, min(bounds.maxX - badgeW - margin, badgeX))
+        badgeY = max(bounds.minY + margin, min(bounds.maxY - badgeH - margin, badgeY))
+
+        let rect = NSRect(x: floor(badgeX), y: floor(badgeY), width: badgeW, height: badgeH)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+
+        NSColor(calibratedWhite: 0.09, alpha: 0.88).setFill()
+        path.fill()
+
+        NSColor.white.withAlphaComponent(0.18).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        let textOrigin = NSPoint(
+            x: rect.minX + paddingX,
+            y: rect.midY - textSize.height / 2.0
+        )
+        attributed.draw(at: textOrigin)
+
+        if isLocked,
+           let lockImg = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)?
+               .withSymbolConfiguration(
+                   NSImage.SymbolConfiguration(pointSize: 10.0, weight: .semibold)
+                       .applying(.init(paletteColors: [NSColor(calibratedRed: 0.48, green: 0.80, blue: 1.0, alpha: 1.0)]))
+               ) {
+            let iconRect = NSRect(
+                x: rect.maxX - paddingX - lockImg.size.width,
+                y: rect.midY - lockImg.size.height / 2.0,
+                width: lockImg.size.width,
+                height: lockImg.size.height
+            )
+            lockImg.draw(in: iconRect)
         }
     }
 

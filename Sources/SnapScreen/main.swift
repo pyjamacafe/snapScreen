@@ -7,6 +7,10 @@ if CommandLine.arguments.contains("--version") || CommandLine.arguments.contains
     exit(0)
 }
 
+if CommandLine.arguments.contains("--show-menubar-icon") {
+    UserDefaults.standard.set(false, forKey: "snapScreen.hideMenubarIcon")
+}
+
 @MainActor
 private func runApplication() {
     let app = NSApplication.shared

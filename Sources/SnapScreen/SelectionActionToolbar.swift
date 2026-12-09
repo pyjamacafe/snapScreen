@@ -122,7 +122,7 @@ final class SelectionActionToolbar: NSView {
         // Primary Copy button (icon only)
         let copyBtn = ToolbarPillButton(
             frame: NSRect(x: 129, y: 5, width: 36, height: 28),
-            symbolName: "checkmark",
+            symbolName: "doc.on.clipboard",
             accessibilityLabel: "Copy",
             style: .primary,
             toolTip: "Copy to Clipboard (Enter)",
@@ -242,7 +242,7 @@ private final class ToolbarPillButton: NSView {
     private func buildContent(symbolName: String, accessibilityLabel: String) {
         let symbolConfig = NSImage.SymbolConfiguration(
             pointSize: style == .primary ? 13.5 : 13.0,
-            weight: style == .primary ? .bold : .semibold
+            weight: .semibold
         )
         guard let icon = NSImage(
             systemSymbolName: symbolName,

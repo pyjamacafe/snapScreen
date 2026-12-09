@@ -2,6 +2,12 @@
 
 All notable changes to SnapScreen are documented in this file.
 
+## [1.1.0] - 2026-12-09
+
+- Added editable pixel resolution pill (`W × H`) at the top-left vertex of the selection with an aspect-ratio lock (`🔒`) across text edits, corner/edge handle drags, `⌥ + Arrow` resizing, and new region selections
+- Added **Hide Menubar Icon…** option (re-open SnapScreen from Spotlight or Applications to restore the menubar icon, or pass `--show-menubar-icon`)
+- Replaced the Copy toolbar button icon with the copy/paste clipboard symbol (`doc.on.clipboard`)
+
 ## [1.0.0] - 2026-12-09
 
 - Native macOS menubar screenshot utility (`LSUIElement`) with global `⌘⇧X` hotkey

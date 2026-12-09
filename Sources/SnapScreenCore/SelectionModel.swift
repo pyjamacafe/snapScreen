@@ -50,9 +50,9 @@ public enum SelectionPhase: Sendable, Equatable {
 
 /// Pure state machine for interactive rectangular area & window selection, supporting:
 /// - Click (without dragging past `dragThreshold`) on a hovered window to select it
-/// - Click-and-drag to create a freeform region (with Shift for 1:1 square, Space to reposition)
+/// - Click-and-drag to create a freeform or aspect-locked region (with Shift for 1:1 square, Space to reposition)
 /// - Post-selection modification via 8 corner/edge resize handles, interior dragging,
-///   edge-perimeter grabbing, and keyboard fine-tuning (nudge / resize)
+///   edge-perimeter grabbing, direct width/height editing, aspect-ratio locking, and keyboard nudging
 /// Operates in AppKit global screen coordinates (origin bottom-left, Y upward).
 public struct SelectionModel: Sendable, Equatable {
     public static let defaultMinimumDimension: CGFloat = 3.0
@@ -61,6 +61,9 @@ public struct SelectionModel: Sendable, Equatable {
     public let minimumDimension: CGFloat
     public let dragThreshold: CGFloat
     public private(set) var phase: SelectionPhase = .idle
+
+    // Aspect ratio lock (width / height)
+    public private(set) var lockedAspectRatio: CGFloat?
 
     // Creation & click-vs-drag state
     public private(set) var anchorPoint: CGPoint = .zero
@@ -83,6 +86,10 @@ public struct SelectionModel: Sendable, Equatable {
     ) {
         self.minimumDimension = minimumDimension
         self.dragThreshold = dragThreshold
+    }
+
+    public var isAspectRatioLocked: Bool {
+        lockedAspectRatio != nil
     }
 
     /// True while a mouse drag is actively creating, moving, or resizing a selection.
@@ -130,6 +137,109 @@ public struct SelectionModel: Sendable, Equatable {
                 constrainAspect: isSquareConstrained
             )
         }
+    }
+
+    // MARK: - Aspect Ratio Lock & Explicit Resolution Editing
+
+    public mutating func toggleAspectRatioLock() {
+        if lockedAspectRatio != nil {
+            lockedAspectRatio = nil
+        } else if let rect = selectionRect, rect.width > 0, rect.height > 0 {
+            lockedAspectRatio = rect.width / rect.height
+        }
+    }
+
+    public mutating func setAspectRatioLocked(_ locked: Bool) {
+        if locked {
+            if let rect = selectionRect, rect.width > 0, rect.height > 0 {
+                lockedAspectRatio = rect.width / rect.height
+            }
+        } else {
+            lockedAspectRatio = nil
+        }
+    }
+
+    /// Sets an explicit width (in AppKit points) while in `.adjusting` mode.
+    /// If aspect ratio is locked, proportionally updates height to match `lockedAspectRatio`.
+    public mutating func setWidth(_ newWidth: CGFloat, within bounds: CGRect? = nil) {
+        guard phase == .adjusting, let rect = committedRect else { return }
+        let targetWidth = max(minimumDimension, newWidth)
+        let targetHeight: CGFloat
+        if let ratio = lockedAspectRatio, ratio > 0 {
+            targetHeight = max(minimumDimension, targetWidth / ratio)
+        } else {
+            targetHeight = rect.height
+        }
+        applyExplicitSize(width: targetWidth, height: targetHeight, within: bounds)
+    }
+
+    /// Sets an explicit height (in AppKit points) while in `.adjusting` mode.
+    /// If aspect ratio is locked, proportionally updates width to match `lockedAspectRatio`.
+    public mutating func setHeight(_ newHeight: CGFloat, within bounds: CGRect? = nil) {
+        guard phase == .adjusting, let rect = committedRect else { return }
+        let targetHeight = max(minimumDimension, newHeight)
+        let targetWidth: CGFloat
+        if let ratio = lockedAspectRatio, ratio > 0 {
+            targetWidth = max(minimumDimension, targetHeight * ratio)
+        } else {
+            targetWidth = rect.width
+        }
+        applyExplicitSize(width: targetWidth, height: targetHeight, within: bounds)
+    }
+
+    /// Sets both width and height (in AppKit points) anchored at the top-left vertex,
+    /// optionally clamping inside `bounds`. Updates `lockedAspectRatio` if currently locked.
+    public mutating func setSize(width: CGFloat, height: CGFloat, within bounds: CGRect? = nil) {
+        guard phase == .adjusting else { return }
+        let w = max(minimumDimension, width)
+        let h = max(minimumDimension, height)
+        if lockedAspectRatio != nil {
+            lockedAspectRatio = w / h
+        }
+        applyExplicitSize(width: w, height: h, within: bounds)
+    }
+
+    private mutating func applyExplicitSize(width: CGFloat, height: CGFloat, within bounds: CGRect?) {
+        guard let rect = committedRect else { return }
+        var w = max(minimumDimension, width)
+        var h = max(minimumDimension, height)
+
+        if let bounds, bounds.width > 0, bounds.height > 0 {
+            if let ratio = lockedAspectRatio, ratio > 0 {
+                if w > bounds.width {
+                    w = bounds.width
+                    h = max(minimumDimension, w / ratio)
+                }
+                if h > bounds.height {
+                    h = bounds.height
+                    w = max(minimumDimension, h * ratio)
+                }
+            } else {
+                w = min(w, bounds.width)
+                h = min(h, bounds.height)
+            }
+        }
+
+        // Keep top-left vertex (minX, maxY) anchored so the resolution pill stays steady.
+        var originX = rect.minX
+        var originY = rect.maxY - h
+
+        if let bounds, bounds.width > 0, bounds.height > 0 {
+            if originX + w > bounds.maxX {
+                originX = bounds.maxX - w
+            }
+            if originX < bounds.minX {
+                originX = bounds.minX
+            }
+            if originY < bounds.minY {
+                originY = bounds.minY
+            }
+            if originY + h > bounds.maxY {
+                originY = bounds.maxY - h
+            }
+        }
+
+        committedRect = CGRect(x: originX, y: originY, width: w, height: h)
     }
 
     // MARK: - Hit Testing
@@ -330,6 +440,7 @@ public struct SelectionModel: Sendable, Equatable {
                windowRect.width >= minimumDimension,
                windowRect.height >= minimumDimension {
                 committedRect = windowRect
+                lockedAspectRatio = nil
                 phase = .adjusting
             } else {
                 let rect = computeCreatingRect()
@@ -337,7 +448,7 @@ public struct SelectionModel: Sendable, Equatable {
                     committedRect = rect
                     phase = .adjusting
                 } else {
-                    reset()
+                    reset(clearAspectLock: false)
                 }
             }
 
@@ -393,10 +504,23 @@ public struct SelectionModel: Sendable, Equatable {
     }
 
     /// Adjusts selection dimensions while keeping the top-left corner anchored (AppKit Y-up).
+    /// Respects `lockedAspectRatio` when locked.
     public mutating func resizeBy(dWidth: CGFloat, dHeight: CGFloat) {
         guard phase == .adjusting, let rect = committedRect else { return }
-        let newWidth = max(minimumDimension, rect.width + dWidth)
-        let newHeight = max(minimumDimension, rect.height + dHeight)
+        let newWidth: CGFloat
+        let newHeight: CGFloat
+        if let ratio = lockedAspectRatio, ratio > 0 {
+            if dWidth != 0 {
+                newWidth = max(minimumDimension, rect.width + dWidth)
+                newHeight = max(minimumDimension, newWidth / ratio)
+            } else {
+                newHeight = max(minimumDimension, rect.height + dHeight)
+                newWidth = max(minimumDimension, newHeight * ratio)
+            }
+        } else {
+            newWidth = max(minimumDimension, rect.width + dWidth)
+            newHeight = max(minimumDimension, rect.height + dHeight)
+        }
         let topY = rect.maxY
         committedRect = CGRect(
             x: rect.minX,
@@ -406,7 +530,7 @@ public struct SelectionModel: Sendable, Equatable {
         )
     }
 
-    public mutating func reset() {
+    public mutating func reset(clearAspectLock: Bool = true) {
         phase = .idle
         anchorPoint = .zero
         rawEndPoint = .zero
@@ -419,22 +543,35 @@ public struct SelectionModel: Sendable, Equatable {
         interactionInitialRect = .zero
         interactionStartPointer = .zero
         activeResizePointer = .zero
+        if clearAspectLock {
+            lockedAspectRatio = nil
+        }
     }
 
     // MARK: - Private Geometry
 
     private func computeCreatingRect() -> CGRect {
+        let effectiveRatio: CGFloat? = lockedAspectRatio ?? (isSquareConstrained ? 1.0 : nil)
         let endPoint: CGPoint
-        if isSquareConstrained {
+
+        if let ratio = effectiveRatio, ratio > 0 {
             let dx = rawEndPoint.x - anchorPoint.x
             let dy = rawEndPoint.y - anchorPoint.y
-            let side = max(abs(dx), abs(dy))
             let signX: CGFloat = dx >= 0 ? 1 : -1
             let signY: CGFloat = dy >= 0 ? 1 : -1
-            endPoint = CGPoint(
-                x: anchorPoint.x + signX * side,
-                y: anchorPoint.y + signY * side
-            )
+            let absW = abs(dx)
+            let absH = abs(dy)
+            if absW / ratio >= absH {
+                endPoint = CGPoint(
+                    x: anchorPoint.x + signX * absW,
+                    y: anchorPoint.y + signY * (absW / ratio)
+                )
+            } else {
+                endPoint = CGPoint(
+                    x: anchorPoint.x + signX * (absH * ratio),
+                    y: anchorPoint.y + signY * absH
+                )
+            }
         } else {
             endPoint = rawEndPoint
         }
@@ -453,35 +590,44 @@ public struct SelectionModel: Sendable, Equatable {
         pointer: CGPoint,
         constrainAspect: Bool
     ) -> CGRect {
+        let lockedRatio = lockedAspectRatio
+
         switch handle {
         case .left:
-            return CGRect(
-                x: min(pointer.x, r.maxX),
-                y: r.minY,
-                width: abs(r.maxX - pointer.x),
-                height: r.height
-            )
+            let newW = abs(r.maxX - pointer.x)
+            let newX = min(pointer.x, r.maxX)
+            if let ratio = lockedRatio, ratio > 0 {
+                let newH = newW / ratio
+                return CGRect(x: newX, y: r.midY - newH / 2.0, width: newW, height: newH)
+            }
+            return CGRect(x: newX, y: r.minY, width: newW, height: r.height)
+
         case .right:
-            return CGRect(
-                x: min(r.minX, pointer.x),
-                y: r.minY,
-                width: abs(pointer.x - r.minX),
-                height: r.height
-            )
+            let newW = abs(pointer.x - r.minX)
+            let newX = min(r.minX, pointer.x)
+            if let ratio = lockedRatio, ratio > 0 {
+                let newH = newW / ratio
+                return CGRect(x: newX, y: r.midY - newH / 2.0, width: newW, height: newH)
+            }
+            return CGRect(x: newX, y: r.minY, width: newW, height: r.height)
+
         case .top:
-            return CGRect(
-                x: r.minX,
-                y: min(r.minY, pointer.y),
-                width: r.width,
-                height: abs(pointer.y - r.minY)
-            )
+            let newH = abs(pointer.y - r.minY)
+            let newY = min(r.minY, pointer.y)
+            if let ratio = lockedRatio, ratio > 0 {
+                let newW = newH * ratio
+                return CGRect(x: r.midX - newW / 2.0, y: newY, width: newW, height: newH)
+            }
+            return CGRect(x: r.minX, y: newY, width: r.width, height: newH)
+
         case .bottom:
-            return CGRect(
-                x: r.minX,
-                y: min(pointer.y, r.maxY),
-                width: r.width,
-                height: abs(r.maxY - pointer.y)
-            )
+            let newH = abs(r.maxY - pointer.y)
+            let newY = min(pointer.y, r.maxY)
+            if let ratio = lockedRatio, ratio > 0 {
+                let newW = newH * ratio
+                return CGRect(x: r.midX - newW / 2.0, y: newY, width: newW, height: newH)
+            }
+            return CGRect(x: r.minX, y: newY, width: r.width, height: newH)
 
         case .topLeft, .topRight, .bottomRight, .bottomLeft:
             let fixed: CGPoint
@@ -493,9 +639,11 @@ public struct SelectionModel: Sendable, Equatable {
             default:           fixed = r.origin
             }
 
+            let effectiveAspect: CGFloat? = lockedRatio
+                ?? ((constrainAspect && r.width > 0 && r.height > 0) ? (r.width / r.height) : nil)
+
             var moving = pointer
-            if constrainAspect, r.width > 0, r.height > 0 {
-                let aspect = r.width / r.height
+            if let aspect = effectiveAspect, aspect > 0 {
                 let dx = pointer.x - fixed.x
                 let dy = pointer.y - fixed.y
                 let signX: CGFloat = dx >= 0 ? 1 : -1

@@ -194,4 +194,67 @@ struct SelectionModelTests {
         #expect(cancelDragModel.endInteraction() == .idle)
         #expect(cancelDragModel.selectionRect == nil)
     }
+
+    @Test("Edits width/height from top-left anchor and preserves locked aspect ratio across edits, handles, and fresh drags")
+    func editableResolutionAndAspectRatioLock() {
+        let screenBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        var model = SelectionModel()
+
+        // Create initial 320x200 box with top-left vertex at (100, 700)
+        model.beginInteraction(at: CGPoint(x: 100, y: 500))
+        model.updateDrag(to: CGPoint(x: 420, y: 700), shiftPressed: false, spacePressed: false)
+        model.endInteraction()
+        #expect(model.selectionRect == CGRect(x: 100, y: 500, width: 320, height: 200))
+
+        // Edit width unlocked to 640 -> height stays 200, top-left stays at (100, 700)
+        model.setWidth(640, within: screenBounds)
+        #expect(model.selectionRect == CGRect(x: 100, y: 500, width: 640, height: 200))
+
+        // Edit height unlocked to 360 -> 640x360 (16:9), top-left stays at (100, 700)
+        model.setHeight(360, within: screenBounds)
+        #expect(model.selectionRect == CGRect(x: 100, y: 340, width: 640, height: 360))
+
+        // Lock 16:9 aspect ratio
+        model.toggleAspectRatioLock()
+        #expect(model.isAspectRatioLocked == true)
+
+        // Edit width while locked -> 960 -> height automatically becomes 540 (16:9)
+        model.setWidth(960, within: screenBounds)
+        #expect(abs((model.selectionRect?.width ?? 0) - 960) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 540) < 0.01)
+        #expect(abs((model.selectionRect?.maxY ?? 0) - 700) < 0.01)
+
+        // Edit height while locked -> 450 -> width automatically becomes 800 (16:9)
+        model.setHeight(450, within: screenBounds)
+        #expect(abs((model.selectionRect?.width ?? 0) - 800) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 450) < 0.01)
+
+        // Dragging right edge while locked preserves 16:9 symmetrically
+        let current = model.selectionRect!
+        model.beginInteraction(at: CGPoint(x: current.maxX, y: current.midY))
+        #expect(model.phase == .resizing(.right))
+        model.updateDrag(to: CGPoint(x: current.minX + 640, y: current.midY), shiftPressed: false, spacePressed: false)
+        model.endInteraction()
+        #expect(abs((model.selectionRect?.width ?? 0) - 640) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 360) < 0.01)
+
+        // Dragging a fresh region outside while locked keeps 16:9 ratio
+        model.beginInteraction(at: CGPoint(x: 50, y: 50))
+        model.updateDrag(to: CGPoint(x: 370, y: 100), shiftPressed: false, spacePressed: false)
+        model.endInteraction()
+        #expect(abs((model.selectionRect?.width ?? 0) - 320) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 180) < 0.01)
+
+        // Keyboard Option+Arrow resize while locked preserves 16:9
+        model.resizeBy(dWidth: 160, dHeight: 0)
+        #expect(abs((model.selectionRect?.width ?? 0) - 480) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 270) < 0.01)
+
+        // Unlocking restores free editing
+        model.toggleAspectRatioLock()
+        #expect(model.isAspectRatioLocked == false)
+        model.setWidth(500, within: screenBounds)
+        #expect(abs((model.selectionRect?.width ?? 0) - 500) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 270) < 0.01)
+    }
 }

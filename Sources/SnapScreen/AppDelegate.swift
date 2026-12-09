@@ -23,9 +23,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        setupStatusItem()
+        statusMenu.delegate = self
+        if !preferences.hideMenubarIcon {
+            showStatusItem()
+        }
         registerGlobalHotKey()
         configureUpdaterAndPermissions()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if preferences.hideMenubarIcon || statusItem == nil {
+            preferences.hideMenubarIcon = false
+            showStatusItem()
+            DispatchQueue.main.async { [weak self] in
+                self?.statusItem?.button?.performClick(nil)
+            }
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -64,14 +78,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Status Bar Setup
 
-    private func setupStatusItem() {
+    private func showStatusItem() {
+        guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
         setStatusIcon(systemName: "camera.viewfinder", description: "SnapScreen")
-
-        statusMenu.delegate = self
         item.menu = statusMenu
         rebuildMenu()
+    }
+
+    private func hideStatusItem() {
+        iconResetWorkItem?.cancel()
+        iconResetWorkItem = nil
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
     }
 
     private func setStatusIcon(systemName: String, description: String) {
@@ -88,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func flashSuccessIcon() {
+        guard statusItem != nil else { return }
         iconResetWorkItem?.cancel()
         setStatusIcon(systemName: "checkmark.circle.fill", description: "Screenshot copied")
 
@@ -231,6 +254,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusMenu.addItem(launchAtLoginItem)
         }
 
+        let hideIconItem = NSMenuItem(
+            title: "Hide Menubar Icon…",
+            action: #selector(hideMenubarIconClicked),
+            keyEquivalent: ""
+        )
+        hideIconItem.target = self
+        statusMenu.addItem(hideIconItem)
+
         statusMenu.addItem(.separator())
 
         let checkUpdatesItem = NSMenuItem(
@@ -359,6 +390,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleCopyToastClicked() {
         preferences.showCopyToast.toggle()
+    }
+
+    @objc private func hideMenubarIconClicked() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Hide SnapScreen Menubar Icon?"
+        alert.informativeText = """
+        SnapScreen will keep running in the background and ⌘⇧X will continue to work. To show the menubar icon again, open SnapScreen from Spotlight or Applications.
+        """
+        alert.addButton(withTitle: "Hide Icon")
+        alert.addButton(withTitle: "Cancel")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            preferences.hideMenubarIcon = true
+            hideStatusItem()
+        }
     }
 
     @objc private func toggleLaunchAtLoginClicked() {

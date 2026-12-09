@@ -14,6 +14,7 @@ Press **`⌘ + Shift + X`** from any app to click a window or drag-select a regi
   - **Click to Capture Window / Drag to Select Region** — hovering highlights the window under your cursor; click once to snap the selection to that window (or double-click to copy immediately), or click and drag anywhere to draw a custom region
   - **Pixel Magnifier Box** — clean 8× zoomed `15 × 15` pixel grid with center target crosshair while hovering, dragging, or resizing edges
   - **Drop Shadow (`⌥` Option)** — press **`Option`** (or click the shadow toggle on the toolbar) to add rounded corners and a soft macOS drop shadow on a transparent PNG background
+  - **Editable Resolution & Aspect Ratio Lock** — shows the live pixel resolution (`W × H`) at the top-left vertex; click either dimension to type exact pixel values, and click the lock icon (`🔒`) to lock the current aspect ratio across edits, handle drags, and new region selections
   - **Modify Selection Before Capture** — fine-tune the selection with 8 corner/edge resize handles, drag inside to reposition, drag outside to start fresh, or nudge/resize with arrow keys (`←↑→↓`, `Shift` for 10pt steps, `⌥+Arrows` to resize)
   - **Icon-Only Floating Toolbar** — Cancel (`Esc`), Shadow (`⌥`), Save (`⌘S`), and Copy (`Enter` / `⌘C` / double-click)
 - **Retina Clipboard Output** — writes lossless PNG (144 DPI on 2x displays) and TIFF representations directly to `NSPasteboard`.
