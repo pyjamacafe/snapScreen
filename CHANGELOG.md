@@ -2,6 +2,11 @@
 
 All notable changes to SnapScreen are documented in this file.
 
+## [1.5.0] - 2026-12-09
+
+- Added drag-to-move for all existing annotations (mosaic/blur boxes re-pixelate live while dragging, step numbers, text labels, arrows, lines, rectangle/ellipse borders, and pen/highlighter strokes)
+- Added double-click to re-edit existing text labels in place, arrow-key nudging (`1 pt` / `Shift` `10 pt`), `Delete`/`Backspace` removal of selected annotations, and snapshot-based Undo/Redo (`⌘Z` / `⇧⌘Z`) across moves, edits, and deletions
+
 ## [1.4.0] - 2026-12-09
 
 - Added full Xnip-style **inline annotation suite** directly on the selection overlay: Rectangle, Ellipse, sculpted Arrow, Line, smooth Bézier Pen, translucent Highlighter, Pixelate/Mosaic redaction, inline Text editor, and auto-incrementing Numbered Step Callouts (`1`, `2`, `3`…)

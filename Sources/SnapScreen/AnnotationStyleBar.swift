@@ -169,6 +169,7 @@ final class InlineAnnotationTextField: NSTextField, NSTextFieldDelegate {
         maxAllowedWidth: CGFloat,
         color: AnnotationColor,
         fontSize: CGFloat,
+        initialText: String = "",
         onCommit: @escaping (String) -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -189,6 +190,7 @@ final class InlineAnnotationTextField: NSTextField, NSTextFieldDelegate {
         lineBreakMode = .byWordWrapping
         font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
         textColor = NSColor(srgbRed: color.red, green: color.green, blue: color.blue, alpha: 1.0)
+        stringValue = initialText
         placeholderAttributedString = NSAttributedString(
             string: "Type…",
             attributes: [
@@ -202,6 +204,10 @@ final class InlineAnnotationTextField: NSTextField, NSTextFieldDelegate {
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
         layer?.borderWidth = 1.0
         layer?.borderColor = NSColor(calibratedRed: 0.25, green: 0.65, blue: 1.0, alpha: 0.90).cgColor
+
+        if !initialText.isEmpty {
+            resizeToFitText()
+        }
     }
 
     @available(*, unavailable)

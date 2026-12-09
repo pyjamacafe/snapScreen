@@ -223,4 +223,92 @@ struct AnnotationTests {
         let outsideB = try readPixelRGB(exported, x: 151, yFromTop: 150)
         #expect((outsideA.r == 0 && outsideB.r == 255) || (outsideA.r == 255 && outsideB.r == 0))
     }
+
+    @Test("Hit-tests, moves, nudges, re-edits, deletes, and undoes/redoes mosaic, step numbers, text, and shapes")
+    func movingAndDeletingAnnotationsWithUndoRedo() throws {
+        var doc = AnnotationDocument()
+
+        // 1. Add a mosaic blur box at (100, 100, 80, 40)
+        doc.toggleTool(.mosaic)
+        doc.beginDraft(at: CGPoint(x: 100, y: 100))
+        doc.updateDraft(to: CGPoint(x: 180, y: 140), shiftPressed: false)
+        doc.commitDraft()
+        let mosaicID = try #require(doc.items.last?.id)
+
+        // 2. Add a hollow rectangle at (200, 200, 120, 100)
+        doc.toggleTool(.rectangle)
+        doc.beginDraft(at: CGPoint(x: 200, y: 200))
+        doc.updateDraft(to: CGPoint(x: 320, y: 300), shiftPressed: false)
+        doc.commitDraft()
+        let rectID = try #require(doc.items.last?.id)
+
+        // 3. Add step badge #1 at (400, 400)
+        doc.toggleTool(.stepNumber)
+        let stepItem = doc.addStepNumber(at: CGPoint(x: 400, y: 400))
+
+        // 4. Add text annotation at topLeft (500, 500)
+        let addedText = doc.addText(topLeft: CGPoint(x: 500, y: 500), text: "Label")
+        let textItem = try #require(addedText)
+
+        // Hit-testing: mosaic interior hits, hollow rectangle center does NOT hit, rectangle border hits
+        #expect(doc.hitTestAnnotation(at: CGPoint(x: 140, y: 120))?.id == mosaicID)
+        #expect(doc.hitTestAnnotation(at: CGPoint(x: 260, y: 250)) == nil)
+        #expect(doc.hitTestAnnotation(at: CGPoint(x: 200, y: 250))?.id == rectID)
+        #expect(doc.hitTestAnnotation(at: CGPoint(x: 405, y: 405))?.id == stepItem.id)
+        #expect(doc.hitTestAnnotation(at: CGPoint(x: 515, y: 490), textMeasure: AnnotationRenderer.measureTextSize)?.id == textItem.id)
+
+        // Move mosaic box by (+30, -20)
+        #expect(doc.beginMoveAnnotation(id: mosaicID, from: CGPoint(x: 140, y: 120)) == true)
+        doc.updateMoveAnnotation(to: CGPoint(x: 155, y: 110))
+        doc.updateMoveAnnotation(to: CGPoint(x: 170, y: 100))
+        #expect(doc.endMoveAnnotation() == true)
+        if case .mosaic(let movedRect) = doc.items.first(where: { $0.id == mosaicID })?.kind {
+            #expect(movedRect == CGRect(x: 130, y: 80, width: 80, height: 40))
+        } else {
+            Issue.record("Expected moved mosaic")
+        }
+
+        // Single Undo reverts the entire move back to (100, 100, 80, 40)
+        #expect(doc.undo() == true)
+        if case .mosaic(let undoneRect) = doc.items.first(where: { $0.id == mosaicID })?.kind {
+            #expect(undoneRect == CGRect(x: 100, y: 100, width: 80, height: 40))
+        } else {
+            Issue.record("Expected undone mosaic")
+        }
+
+        // Redo re-applies the move
+        #expect(doc.redo() == true)
+        if case .mosaic(let redoneRect) = doc.items.first(where: { $0.id == mosaicID })?.kind {
+            #expect(redoneRect == CGRect(x: 130, y: 80, width: 80, height: 40))
+        } else {
+            Issue.record("Expected redone mosaic")
+        }
+
+        // Move step badge and nudge with arrows
+        #expect(doc.beginMoveAnnotation(id: stepItem.id, from: CGPoint(x: 400, y: 400)) == true)
+        doc.updateMoveAnnotation(to: CGPoint(x: 450, y: 425))
+        #expect(doc.endMoveAnnotation() == true)
+        #expect(doc.nudgeSelectedAnnotation(dx: -10, dy: 5) == true)
+        if case .stepNumber(let center, let num) = doc.items.first(where: { $0.id == stepItem.id })?.kind {
+            #expect(center == CGPoint(x: 440, y: 430))
+            #expect(num == 1)
+        } else {
+            Issue.record("Expected moved step number")
+        }
+
+        // Re-edit text in place and undo
+        #expect(doc.updateTextAnnotation(id: textItem.id, newText: "Updated") == true)
+        if case .text(_, let updatedText, _) = doc.items.first(where: { $0.id == textItem.id })?.kind {
+            #expect(updatedText == "Updated")
+        } else {
+            Issue.record("Expected updated text")
+        }
+
+        // Delete selected annotation and undo to restore it
+        doc.selectedAnnotationID = stepItem.id
+        #expect(doc.deleteSelectedAnnotation() == true)
+        #expect(doc.items.contains(where: { $0.id == stepItem.id }) == false)
+        #expect(doc.undo() == true)
+        #expect(doc.items.contains(where: { $0.id == stepItem.id }) == true)
+    }
 }

@@ -31,6 +31,7 @@ final class SelectionOverlayController {
     private var styleBar: AnnotationStyleBar?
     private var resolutionBar: SelectionResolutionBar?
     private var inlineTextField: InlineAnnotationTextField?
+    private var editingTextAnnotationID: UUID?
 
     private(set) var includeShadow: Bool = false
 
@@ -241,6 +242,40 @@ final class SelectionOverlayController {
         annotationDocument.activeDraft?.id
     }
 
+    var hiddenAnnotationID: UUID? {
+        editingTextAnnotationID
+    }
+
+    var selectedAnnotation: AnnotationItem? {
+        annotationDocument.selectedAnnotation
+    }
+
+    var hoveredAnnotation: AnnotationItem? {
+        guard phase == .adjusting,
+              !isAnnotatingStroke,
+              !annotationDocument.isMovingAnnotation,
+              inlineTextField == nil,
+              !isPointInsideFloatingControl(toolbar),
+              !isPointInsideFloatingControl(styleBar),
+              !isPointInsideFloatingControl(resolutionBar) else {
+            return nil
+        }
+        guard case .inside = selectionModel.hitTest(point: currentMouseGlobal) else {
+            return nil
+        }
+        return movableAnnotation(at: currentMouseGlobal)
+    }
+
+    private func movableAnnotation(at globalPoint: CGPoint) -> AnnotationItem? {
+        if let activeTool = annotationDocument.selectedTool, activeTool.prefersDrawingOverExisting {
+            return nil
+        }
+        return annotationDocument.hitTestAnnotation(
+            at: globalPoint,
+            textMeasure: AnnotationRenderer.measureTextSize
+        )
+    }
+
     var activeSelectionGlobalRect: CGRect? {
         selectionModel.selectionRect
     }
@@ -285,46 +320,72 @@ final class SelectionOverlayController {
         currentMouseGlobal = globalPoint
         isShiftPressed = modifierFlags.contains(.shift)
 
-        // When an annotation tool is active during .adjusting, drawing takes priority inside the selection.
-        if phase == .adjusting, let activeTool = annotationDocument.selectedTool {
+        if phase == .adjusting {
             let hit = selectionModel.hitTest(point: globalPoint)
-            switch hit {
-            case .handle:
-                // Still allow fine-tuning resize handles even while a tool is selected.
-                break
 
-            case .inside:
-                switch activeTool {
-                case .stepNumber:
-                    annotationDocument.addStepNumber(at: globalPoint)
-                    syncAnnotationToolbarState()
-                    refreshAllViews()
-                    return
-                case .text:
-                    if !hadInlineText {
-                        spawnInlineTextEditor(at: globalPoint)
-                    }
-                    return
-                default:
-                    isAnnotatingStroke = true
-                    annotationDocument.beginDraft(at: globalPoint)
-                    refreshAllViews()
-                    return
-                }
-
-            case .outside:
-                // Avoid accidentally discarding an annotated selection on an outside click.
+            // Priority 1: Resize handles stay grabbable even while annotating.
+            if case .handle = hit {
+                annotationDocument.selectedAnnotationID = nil
+                selectionModel.beginInteraction(
+                    at: globalPoint,
+                    hoveredWindowRect: nil,
+                    shiftPressed: isShiftPressed
+                )
+                updateControlsVisibilityAndPositions()
+                updateCursorForCurrentHover()
+                refreshAllViews()
                 return
             }
-        }
 
-        // Double-clicking inside a placed selection immediately copies it to clipboard.
-        if clickCount >= 2,
-           phase == .adjusting,
-           annotationDocument.selectedTool == nil,
-           selectionModel.hitTest(point: globalPoint) == .inside {
-            confirmCopy()
-            return
+            // Priority 2: Grab & move existing annotations (blur, numbers, text, arrows, shapes).
+            if hit == .inside, let hitItem = movableAnnotation(at: globalPoint) {
+                if clickCount >= 2, case .text = hitItem.kind {
+                    spawnInlineTextEditor(editingExisting: hitItem)
+                    return
+                }
+                annotationDocument.beginMoveAnnotation(id: hitItem.id, from: globalPoint)
+                updateCursorForCurrentHover()
+                refreshAllViews()
+                return
+            }
+
+            // Priority 3: Active drawing tool inside selection (or guard against accidental outside clicks).
+            if let activeTool = annotationDocument.selectedTool {
+                switch hit {
+                case .inside:
+                    annotationDocument.selectedAnnotationID = nil
+                    switch activeTool {
+                    case .stepNumber:
+                        annotationDocument.addStepNumber(at: globalPoint)
+                        syncAnnotationToolbarState()
+                        refreshAllViews()
+                        return
+                    case .text:
+                        if !hadInlineText {
+                            spawnInlineTextEditor(at: globalPoint)
+                        }
+                        return
+                    default:
+                        isAnnotatingStroke = true
+                        annotationDocument.beginDraft(at: globalPoint)
+                        refreshAllViews()
+                        return
+                    }
+                case .outside:
+                    annotationDocument.selectedAnnotationID = nil
+                    refreshAllViews()
+                    return
+                case .handle:
+                    break
+                }
+            }
+
+            // Priority 4: No tool active and clicked empty space inside selection.
+            annotationDocument.selectedAnnotationID = nil
+            if clickCount >= 2, hit == .inside {
+                confirmCopy()
+                return
+            }
         }
 
         let targetWindow = WindowDetector.topmostWindow(at: globalPoint, in: detectableWindows)
@@ -341,6 +402,13 @@ final class SelectionOverlayController {
     func handleMouseDragged(to globalPoint: CGPoint, modifierFlags: NSEvent.ModifierFlags) {
         currentMouseGlobal = globalPoint
         isShiftPressed = modifierFlags.contains(.shift)
+
+        if annotationDocument.isMovingAnnotation {
+            annotationDocument.updateMoveAnnotation(to: globalPoint)
+            NSCursor.closedHand.set()
+            refreshAllViews()
+            return
+        }
 
         if isAnnotatingStroke {
             annotationDocument.updateDraft(to: globalPoint, shiftPressed: isShiftPressed)
@@ -360,6 +428,15 @@ final class SelectionOverlayController {
     func handleMouseUp(at globalPoint: CGPoint, modifierFlags: NSEvent.ModifierFlags) {
         currentMouseGlobal = globalPoint
         isShiftPressed = modifierFlags.contains(.shift)
+
+        if annotationDocument.isMovingAnnotation {
+            annotationDocument.updateMoveAnnotation(to: globalPoint)
+            annotationDocument.endMoveAnnotation()
+            syncAnnotationToolbarState()
+            updateCursorForCurrentHover()
+            refreshAllViews()
+            return
+        }
 
         if isAnnotatingStroke {
             isAnnotatingStroke = false
@@ -393,6 +470,11 @@ final class SelectionOverlayController {
             return
         }
 
+        if annotationDocument.isMovingAnnotation {
+            NSCursor.closedHand.set()
+            return
+        }
+
         if isAnnotatingStroke {
             NSCursor.crosshair.set()
             return
@@ -410,7 +492,9 @@ final class SelectionOverlayController {
             case .handle(let handle):
                 cursor(for: handle).set()
             case .inside:
-                if let tool = annotationDocument.selectedTool {
+                if movableAnnotation(at: currentMouseGlobal) != nil {
+                    NSCursor.openHand.set()
+                } else if let tool = annotationDocument.selectedTool {
                     switch tool {
                     case .text:
                         NSCursor.iBeam.set()
@@ -533,8 +617,6 @@ final class SelectionOverlayController {
         let topLeftGlobal = window.convertPoint(toScreen: NSPoint(x: editorFrame.minX, y: editorFrame.maxY))
 
         let chosenColor = annotationDocument.selectedColor
-        let chosenSize = annotationDocument.selectedStrokeSize
-
         let field = InlineAnnotationTextField(
             frame: editorFrame,
             anchorTopLeftGlobal: topLeftGlobal,
@@ -545,6 +627,7 @@ final class SelectionOverlayController {
                 guard let self else { return }
                 self.inlineTextField?.removeFromSuperview()
                 self.inlineTextField = nil
+                self.editingTextAnnotationID = nil
                 self.annotationDocument.addText(
                     topLeft: topLeftGlobal,
                     text: text,
@@ -559,14 +642,78 @@ final class SelectionOverlayController {
                 guard let self else { return }
                 self.inlineTextField?.removeFromSuperview()
                 self.inlineTextField = nil
+                self.editingTextAnnotationID = nil
                 self.refreshAllViews()
             }
         )
-        _ = chosenSize
+        editingTextAnnotationID = nil
         targetView.addSubview(field)
         inlineTextField = field
         window.makeKey()
         window.makeFirstResponder(field)
+    }
+
+    private func spawnInlineTextEditor(editingExisting item: AnnotationItem) {
+        guard case .text(let topLeftGlobal, let existingText, let maxWidth) = item.kind else { return }
+        guard let targetView = views.first(where: { $0.window?.frame.contains(topLeftGlobal) == true }),
+              let window = targetView.window else {
+            return
+        }
+
+        let localTopLeft = window.convertPoint(fromScreen: topLeftGlobal)
+        let fontSize = item.strokeSize.fontSizePoints
+        let measured = AnnotationRenderer.measureTextSize(existingText, fontSize: fontSize, maxWidth: maxWidth)
+        let editorWidth = max(84, min(maxWidth, measured.width + 16))
+        let editorHeight = max(ceil(fontSize * 1.45) + 6, measured.height + 10)
+
+        let editorFrame = NSRect(
+            x: floor(localTopLeft.x),
+            y: floor(localTopLeft.y - editorHeight),
+            width: editorWidth,
+            height: editorHeight
+        )
+
+        editingTextAnnotationID = item.id
+        annotationDocument.selectedColor = item.color
+        annotationDocument.selectedStrokeSize = item.strokeSize
+        styleBar?.selectedColor = item.color
+        styleBar?.selectedStrokeSize = item.strokeSize
+
+        let field = InlineAnnotationTextField(
+            frame: editorFrame,
+            anchorTopLeftGlobal: topLeftGlobal,
+            maxAllowedWidth: maxWidth,
+            color: item.color,
+            fontSize: fontSize,
+            initialText: existingText,
+            onCommit: { [weak self] newText in
+                guard let self else { return }
+                self.inlineTextField?.removeFromSuperview()
+                self.inlineTextField = nil
+                self.editingTextAnnotationID = nil
+                self.annotationDocument.updateTextAnnotation(
+                    id: item.id,
+                    newText: newText,
+                    color: self.annotationDocument.selectedColor,
+                    strokeSize: self.annotationDocument.selectedStrokeSize
+                )
+                self.syncAnnotationToolbarState()
+                self.refreshAllViews()
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                self.inlineTextField?.removeFromSuperview()
+                self.inlineTextField = nil
+                self.editingTextAnnotationID = nil
+                self.refreshAllViews()
+            }
+        )
+        targetView.addSubview(field)
+        inlineTextField = field
+        window.makeKey()
+        window.makeFirstResponder(field)
+        field.selectText(nil)
+        refreshAllViews()
     }
 
     private func commitInlineTextIfNeeded() {
@@ -847,11 +994,18 @@ final class SelectionOverlayController {
         case .keyDown:
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-            // Escape -> cancel draft, deselect active annotation tool, or dismiss overlay
+            // Escape -> cancel move/draft, deselect annotation/tool, or dismiss overlay
             if event.keyCode == 53 {
-                if isAnnotatingStroke {
+                if annotationDocument.isMovingAnnotation {
+                    annotationDocument.cancelMove()
+                    updateCursorForCurrentHover()
+                    refreshAllViews()
+                } else if isAnnotatingStroke {
                     isAnnotatingStroke = false
                     annotationDocument.cancelDraft()
+                    refreshAllViews()
+                } else if annotationDocument.selectedAnnotationID != nil {
+                    annotationDocument.selectedAnnotationID = nil
                     refreshAllViews()
                 } else if annotationDocument.selectedTool != nil {
                     annotationDocument.selectedTool = nil
@@ -860,6 +1014,16 @@ final class SelectionOverlayController {
                     refreshAllViews()
                 } else {
                     cancel()
+                }
+                return nil
+            }
+
+            // Backspace (51) / Forward Delete (117) -> delete selected annotation
+            if event.keyCode == 51 || event.keyCode == 117 {
+                if selectionModel.phase == .adjusting, annotationDocument.deleteSelectedAnnotation() {
+                    syncAnnotationToolbarState()
+                    updateCursorForCurrentHover()
+                    refreshAllViews()
                 }
                 return nil
             }
@@ -980,6 +1144,22 @@ final class SelectionOverlayController {
         let step: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
         let isResize = flags.contains(.option)
 
+        // If an annotation is selected (and not Option-resizing selection), nudge the annotation cleanly.
+        if !isResize, annotationDocument.selectedAnnotationID != nil {
+            let moved: Bool
+            switch keyCode {
+            case 123: moved = annotationDocument.nudgeSelectedAnnotation(dx: -step, dy: 0)
+            case 124: moved = annotationDocument.nudgeSelectedAnnotation(dx: step, dy: 0)
+            case 125: moved = annotationDocument.nudgeSelectedAnnotation(dx: 0, dy: -step)
+            case 126: moved = annotationDocument.nudgeSelectedAnnotation(dx: 0, dy: step)
+            default:  moved = false
+            }
+            if moved {
+                syncAnnotationToolbarState()
+            }
+            return moved
+        }
+
         // If Option was held specifically for Option+Arrow resize, undo the shadow toggle from that Option press.
         if isResize, optionToggledShadowDuringCurrentHold {
             includeShadow.toggle()
@@ -1022,6 +1202,7 @@ final class SelectionOverlayController {
         cancelInlineTextIfNeeded()
         inlineTextField?.removeFromSuperview()
         inlineTextField = nil
+        editingTextAnnotationID = nil
         resolutionBar?.finishEditing(commit: false)
         resolutionBar?.removeFromSuperview()
         resolutionBar = nil
@@ -1223,6 +1404,9 @@ private final class SelectionOverlayView: NSView {
                 pixelDimensions: controller.pixelDimensions(for: globalSelection),
                 annotations: controller.renderableAnnotations,
                 activeDraftID: controller.activeDraftAnnotationID,
+                hiddenAnnotationID: controller.hiddenAnnotationID,
+                selectedAnnotation: controller.selectedAnnotation,
+                hoveredAnnotation: controller.hoveredAnnotation,
                 window: window
             )
         } else if let hoveredWindow = controller.hoveredWindow {
@@ -1292,12 +1476,15 @@ private final class SelectionOverlayView: NSView {
         pixelDimensions: (width: Int, height: Int),
         annotations: [AnnotationItem],
         activeDraftID: UUID?,
+        hiddenAnnotationID: UUID?,
+        selectedAnnotation: AnnotationItem?,
+        hoveredAnnotation: AnnotationItem?,
         window: NSWindow
     ) {
         let localRectRaw = window.convertFromScreen(globalSelection)
         let clippedLocalRect = localRectRaw.intersection(bounds)
 
-        // Render live annotations clipped cleanly inside the selection cutout.
+        // Render live annotations (and subtle hover/selection outlines) clipped cleanly inside the selection cutout.
         if !annotations.isEmpty,
            !clippedLocalRect.isNull, !clippedLocalRect.isEmpty,
            let cgContext = NSGraphicsContext.current?.cgContext {
@@ -1307,11 +1494,28 @@ private final class SelectionOverlayView: NSView {
             AnnotationRenderer.draw(
                 annotations: annotations,
                 draftID: activeDraftID,
+                hiddenID: hiddenAnnotationID,
                 in: cgContext,
                 sourceImage: snapshot?.image,
                 sourceFrameAppKit: snapshot?.frameAppKit,
                 displayScale: snapshot?.scale ?? window.backingScaleFactor
             )
+            if let selectedAnnotation, selectedAnnotation.id != hiddenAnnotationID {
+                AnnotationRenderer.drawSelectionHighlight(
+                    for: selectedAnnotation,
+                    isSelected: true,
+                    in: cgContext
+                )
+            }
+            if let hoveredAnnotation,
+               hoveredAnnotation.id != selectedAnnotation?.id,
+               hoveredAnnotation.id != hiddenAnnotationID {
+                AnnotationRenderer.drawSelectionHighlight(
+                    for: hoveredAnnotation,
+                    isSelected: false,
+                    in: cgContext
+                )
+            }
             cgContext.restoreGState()
         }
 

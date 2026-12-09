@@ -79,11 +79,59 @@ public enum AnnotationRenderer {
         return context.makeImage()
     }
 
+    /// Measures the exact bounding size of a rendered text annotation so hit-testing matches glyphs 1:1.
+    public static func measureTextSize(_ text: String, fontSize: CGFloat, maxWidth: CGFloat) -> CGSize {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .paragraphStyle: paragraph]
+        )
+        let bounding = attributed.boundingRect(
+            with: NSSize(width: max(40, maxWidth), height: 4000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        return CGSize(width: ceil(bounding.width) + 4, height: ceil(bounding.height) + 2)
+    }
+
+    /// Draws a subtle live hover or selection outline around an annotation (live overlay only, never exported).
+    public static func drawSelectionHighlight(
+        for item: AnnotationItem,
+        isSelected: Bool,
+        in context: CGContext
+    ) {
+        let bounds = item.boundingRect(textMeasure: measureTextSize).insetBy(dx: -3.0, dy: -3.0)
+        guard bounds.width > 1, bounds.height > 1 else { return }
+
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let path = CGPath(roundedRect: bounds, cornerWidth: 4, cornerHeight: 4, transform: nil)
+
+        context.saveGState()
+        // Soft dark backing stroke for contrast on white backgrounds
+        context.setStrokeColor(CGColor(colorSpace: srgb, components: [0, 0, 0, isSelected ? 0.45 : 0.25])!)
+        context.setLineWidth(isSelected ? 2.2 : 1.6)
+        context.setLineDash(phase: 0, lengths: [4, 3])
+        context.addPath(path)
+        context.strokePath()
+
+        // Crisp accent dashed stroke
+        context.setStrokeColor(
+            CGColor(colorSpace: srgb, components: [0.22, 0.64, 1.0, isSelected ? 0.96 : 0.65])!
+        )
+        context.setLineWidth(isSelected ? 1.4 : 1.0)
+        context.setLineDash(phase: 0, lengths: [4, 3])
+        context.addPath(path)
+        context.strokePath()
+        context.restoreGState()
+    }
+
     /// Draws `annotations` into `context`, expecting `context`'s CTM to be in AppKit global logical coordinates
     /// (origin bottom-left, Y upward). Used identically for both live overlay preview and final Retina export.
     public static func draw(
         annotations: [AnnotationItem],
         draftID: UUID?,
+        hiddenID: UUID? = nil,
         in context: CGContext,
         sourceImage: CGImage?,
         sourceFrameAppKit: CGRect?,
@@ -92,6 +140,7 @@ public enum AnnotationRenderer {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
         for item in annotations {
+            if item.id == hiddenID { continue }
             let isDraft = (item.id == draftID)
             let cgColor = CGColor(
                 colorSpace: srgb,
