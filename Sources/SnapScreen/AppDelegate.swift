@@ -1,0 +1,564 @@
+import AppKit
+import Foundation
+import ServiceManagement
+import SnapScreenCore
+import UniformTypeIdentifiers
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem?
+    private let statusMenu = NSMenu()
+    private let hotKeyManager = HotKeyManager()
+    private let overlayController = SelectionOverlayController()
+    private let toastController = CaptureToastController()
+    private let preferences = Preferences.shared
+    private let permissionsManager = PermissionsManager.shared
+    private let updateManager = UpdateManager()
+    private lazy var updateWindowController = UpdateWindowController(updateManager: updateManager)
+
+    private var lastCapture: CapturedScreenshot?
+    private var hotKeyErrorMessage: String?
+    private var iconResetWorkItem: DispatchWorkItem?
+    private var isCapturing = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        setupStatusItem()
+        registerGlobalHotKey()
+        configureUpdaterAndPermissions()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotKeyManager.unregister()
+        overlayController.cancel()
+        toastController.dismissImmediately()
+    }
+
+    private func configureUpdaterAndPermissions() {
+        updateManager.onBeforeQuit = { [weak self] in
+            self?.prepareForUpdateQuit()
+        }
+        updateManager.onAvailableUpdateChanged = { [weak self] _ in
+            self?.rebuildMenu()
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let permissionStatus = await self.permissionsManager.handleLaunchPermissionCheck()
+            if permissionStatus == .clearedStalePermission {
+                self.presentStalePermissionClearedAlert()
+            }
+            self.rebuildMenu()
+            self.updateManager.checkForUpdatesOnLaunch()
+        }
+    }
+
+    /// Synchronously flushes preferences & state right before the updater swaps the bundle and exits.
+    private func prepareForUpdateQuit() {
+        permissionsManager.markPendingPostUpdateCheck()
+        UserDefaults.standard.synchronize()
+        hotKeyManager.unregister()
+        overlayController.cancel()
+        toastController.dismissImmediately()
+    }
+
+    // MARK: - Status Bar Setup
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = item
+        setStatusIcon(systemName: "camera.viewfinder", description: "SnapScreen")
+
+        statusMenu.delegate = self
+        item.menu = statusMenu
+        rebuildMenu()
+    }
+
+    private func setStatusIcon(systemName: String, description: String) {
+        guard let button = statusItem?.button else { return }
+        if let image = NSImage(systemSymbolName: systemName, accessibilityDescription: description) {
+            image.isTemplate = true
+            button.image = image
+            button.title = ""
+        } else {
+            button.image = nil
+            button.title = "Snap"
+        }
+        button.toolTip = "SnapScreen \(AppVersion.current().displayString) — Press ⌘⇧X to capture"
+    }
+
+    private func flashSuccessIcon() {
+        iconResetWorkItem?.cancel()
+        setStatusIcon(systemName: "checkmark.circle.fill", description: "Screenshot copied")
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.setStatusIcon(systemName: "camera.viewfinder", description: "SnapScreen")
+        }
+        iconResetWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
+    }
+
+    // MARK: - Global Hotkey
+
+    private func registerGlobalHotKey() {
+        do {
+            try hotKeyManager.registerCmdShiftX { [weak self] in
+                self?.startAreaCapture()
+            }
+            hotKeyErrorMessage = nil
+        } catch {
+            hotKeyErrorMessage = error.localizedDescription
+            NSLog("SnapScreen hotkey registration failed: %@", error.localizedDescription)
+        }
+    }
+
+    // MARK: - Menu Construction
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildMenu()
+    }
+
+    private func rebuildMenu() {
+        statusMenu.removeAllItems()
+
+        if let update = updateManager.availableUpdate {
+            let updateBannerItem = NSMenuItem(
+                title: "Update Available: v\(update.version.description)…",
+                action: #selector(showAvailableUpdateClicked),
+                keyEquivalent: ""
+            )
+            updateBannerItem.target = self
+            updateBannerItem.image = NSImage(
+                systemSymbolName: "arrow.down.circle.fill",
+                accessibilityDescription: nil
+            )
+            statusMenu.addItem(updateBannerItem)
+            statusMenu.addItem(.separator())
+        }
+
+        let captureItem = NSMenuItem(
+            title: "Capture Area",
+            action: #selector(captureAreaClicked),
+            keyEquivalent: "x"
+        )
+        captureItem.keyEquivalentModifierMask = [.command, .shift]
+        captureItem.target = self
+        captureItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
+        statusMenu.addItem(captureItem)
+
+        if let hotKeyErrorMessage {
+            let warningItem = NSMenuItem(
+                title: "Shortcut ⌘⇧X unavailable",
+                action: nil,
+                keyEquivalent: ""
+            )
+            warningItem.toolTip = hotKeyErrorMessage
+            warningItem.isEnabled = false
+            statusMenu.addItem(warningItem)
+        }
+
+        if !ScreenCaptureService.hasScreenRecordingPermission {
+            statusMenu.addItem(.separator())
+            let permissionItem = NSMenuItem(
+                title: "Grant Screen Recording Permission…",
+                action: #selector(requestPermissionClicked),
+                keyEquivalent: ""
+            )
+            permissionItem.target = self
+            permissionItem.image = NSImage(
+                systemSymbolName: "exclamationmark.shield",
+                accessibilityDescription: nil
+            )
+            statusMenu.addItem(permissionItem)
+        }
+
+        if let lastCapture {
+            statusMenu.addItem(.separator())
+
+            let infoItem = NSMenuItem(
+                title: "Last Capture: \(lastCapture.pixelWidth) × \(lastCapture.pixelHeight) px",
+                action: nil,
+                keyEquivalent: ""
+            )
+            infoItem.isEnabled = false
+            statusMenu.addItem(infoItem)
+
+            let recopyItem = NSMenuItem(
+                title: "Copy Last Capture Again",
+                action: #selector(copyLastCaptureClicked),
+                keyEquivalent: ""
+            )
+            recopyItem.target = self
+            statusMenu.addItem(recopyItem)
+
+            let saveItem = NSMenuItem(
+                title: "Save Last Capture As…",
+                action: #selector(saveLastCaptureClicked),
+                keyEquivalent: ""
+            )
+            saveItem.target = self
+            statusMenu.addItem(saveItem)
+        }
+
+        statusMenu.addItem(.separator())
+
+        let soundItem = NSMenuItem(
+            title: "Play Capture Sound",
+            action: #selector(toggleCaptureSoundClicked),
+            keyEquivalent: ""
+        )
+        soundItem.target = self
+        soundItem.state = preferences.playCaptureSound ? .on : .off
+        statusMenu.addItem(soundItem)
+
+        let toastItem = NSMenuItem(
+            title: "Show Copy Confirmation",
+            action: #selector(toggleCopyToastClicked),
+            keyEquivalent: ""
+        )
+        toastItem.target = self
+        toastItem.state = preferences.showCopyToast ? .on : .off
+        statusMenu.addItem(toastItem)
+
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            let launchAtLoginItem = NSMenuItem(
+                title: "Launch at Login",
+                action: #selector(toggleLaunchAtLoginClicked),
+                keyEquivalent: ""
+            )
+            launchAtLoginItem.target = self
+            launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+            statusMenu.addItem(launchAtLoginItem)
+        }
+
+        statusMenu.addItem(.separator())
+
+        let checkUpdatesItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdatesClicked),
+            keyEquivalent: ""
+        )
+        checkUpdatesItem.target = self
+        statusMenu.addItem(checkUpdatesItem)
+
+        let autoCheckItem = NSMenuItem(
+            title: "Automatically Check for Updates",
+            action: #selector(toggleAutoCheckUpdatesClicked),
+            keyEquivalent: ""
+        )
+        autoCheckItem.target = self
+        autoCheckItem.state = updateManager.autoCheckEnabled ? .on : .off
+        statusMenu.addItem(autoCheckItem)
+
+        let resetPermItem = NSMenuItem(
+            title: "Reset Screen Recording Permission…",
+            action: #selector(resetPermissionsClicked),
+            keyEquivalent: ""
+        )
+        resetPermItem.target = self
+        statusMenu.addItem(resetPermItem)
+
+        statusMenu.addItem(.separator())
+
+        let versionItem = NSMenuItem(
+            title: "SnapScreen \(AppVersion.current().displayString)",
+            action: nil,
+            keyEquivalent: ""
+        )
+        versionItem.isEnabled = false
+        statusMenu.addItem(versionItem)
+
+        let quitItem = NSMenuItem(
+            title: "Quit SnapScreen",
+            action: #selector(quitClicked),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        statusMenu.addItem(quitItem)
+    }
+
+    // MARK: - Actions
+
+    @objc private func captureAreaClicked() {
+        // Let the menubar dropdown finish dismissing before presenting the selection overlay.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.startAreaCapture()
+        }
+    }
+
+    @objc private func requestPermissionClicked() {
+        ScreenCaptureService.requestScreenRecordingPermission()
+        ScreenCaptureService.openScreenRecordingSettings()
+    }
+
+    @objc private func resetPermissionsClicked() {
+        Task { @MainActor [weak self] in
+            await self?.permissionsManager.resetAndRequestPermissions()
+            self?.rebuildMenu()
+        }
+    }
+
+    @objc private func showAvailableUpdateClicked() {
+        updateWindowController.show()
+    }
+
+    @objc private func checkForUpdatesClicked() {
+        updateManager.checkForUpdates(userInitiated: true)
+        updateWindowController.show()
+    }
+
+    @objc private func toggleAutoCheckUpdatesClicked() {
+        updateManager.autoCheckEnabled.toggle()
+    }
+
+    @objc private func copyLastCaptureClicked() {
+        guard let lastCapture else { return }
+        do {
+            try ClipboardService.copyToClipboard(screenshot: lastCapture)
+            flashSuccessIcon()
+            if preferences.showCopyToast {
+                toastController.showCopiedToast(screenshot: lastCapture)
+            }
+        } catch {
+            presentErrorAlert(title: "Clipboard Error", message: error.localizedDescription)
+        }
+    }
+
+    @objc private func saveLastCaptureClicked() {
+        guard let lastCapture else { return }
+        presentSavePanel(for: lastCapture)
+    }
+
+    private func presentSavePanel(for screenshot: CapturedScreenshot) {
+        NSApp.activate(ignoringOtherApps: true)
+        let savePanel = NSSavePanel()
+        savePanel.allowedContentTypes = [.png]
+        savePanel.canCreateDirectories = true
+        savePanel.nameFieldStringValue = defaultFilename()
+
+        if let desktopURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first {
+            savePanel.directoryURL = desktopURL
+        }
+
+        if savePanel.runModal() == .OK, let destinationURL = savePanel.url {
+            do {
+                try screenshot.pngData.write(to: destinationURL, options: .atomic)
+                if preferences.playCaptureSound {
+                    playShutterSound()
+                }
+                flashSuccessIcon()
+            } catch {
+                presentErrorAlert(title: "Save Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func toggleCaptureSoundClicked() {
+        preferences.playCaptureSound.toggle()
+    }
+
+    @objc private func toggleCopyToastClicked() {
+        preferences.showCopyToast.toggle()
+    }
+
+    @objc private func toggleLaunchAtLoginClicked() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            presentErrorAlert(
+                title: "Launch at Login Unavailable",
+                message: "Move SnapScreen.app to /Applications to enable Launch at Login.\n\n\(error.localizedDescription)"
+            )
+        }
+    }
+
+    @objc private func quitClicked() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Capture Orchestration
+
+    func startAreaCapture() {
+        guard !overlayController.isActive, !isCapturing else { return }
+
+        if !ScreenCaptureService.hasScreenRecordingPermission {
+            ScreenCaptureService.requestScreenRecordingPermission()
+            presentPermissionAlert()
+            return
+        }
+
+        permissionsManager.recordAuthorizedIfGranted()
+        toastController.dismissImmediately()
+        isCapturing = true
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let session = try await ScreenCaptureService.captureSession()
+                self.isCapturing = false
+                self.overlayController.beginSelection(session: session) { [weak self] outcome in
+                    self?.handleSelectionOutcome(outcome, snapshots: session.snapshots)
+                }
+            } catch ScreenCaptureError.permissionDenied {
+                self.isCapturing = false
+                self.presentPermissionAlert()
+            } catch {
+                self.isCapturing = false
+                self.presentErrorAlert(
+                    title: "Screenshot Failed",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func handleSelectionOutcome(
+        _ outcome: SelectionOverlayOutcome,
+        snapshots: [FrozenDisplaySnapshot]
+    ) {
+        switch outcome {
+        case .cancelled:
+            return
+
+        case .copyToClipboard(let appKitRect, let includeShadow):
+            do {
+                let extracted = try ScreenCaptureService.extractRegion(
+                    appKitRect: appKitRect,
+                    from: snapshots
+                )
+                let finalResult = applyShadowIfNeeded(extracted, includeShadow: includeShadow)
+                let saved = try ClipboardService.copyToClipboard(
+                    cgImage: finalResult.cgImage,
+                    logicalSize: finalResult.logicalSize,
+                    scale: finalResult.scale
+                )
+                lastCapture = saved
+                flashSuccessIcon()
+                if preferences.playCaptureSound {
+                    playShutterSound()
+                }
+                if preferences.showCopyToast {
+                    toastController.showCopiedToast(
+                        screenshot: saved,
+                        near: CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+                    )
+                }
+            } catch {
+                presentErrorAlert(title: "Screenshot Failed", message: error.localizedDescription)
+            }
+
+        case .saveToFile(let appKitRect, let includeShadow):
+            do {
+                let extracted = try ScreenCaptureService.extractRegion(
+                    appKitRect: appKitRect,
+                    from: snapshots
+                )
+                let finalResult = applyShadowIfNeeded(extracted, includeShadow: includeShadow)
+                guard let pngData = ImageEncoder.pngData(
+                    from: finalResult.cgImage,
+                    scale: finalResult.scale
+                ) else {
+                    throw ClipboardError.encodingFailed
+                }
+                let screenshot = CapturedScreenshot(
+                    cgImage: finalResult.cgImage,
+                    logicalSize: finalResult.logicalSize,
+                    scale: finalResult.scale,
+                    pngData: pngData
+                )
+                lastCapture = screenshot
+                presentSavePanel(for: screenshot)
+            } catch {
+                presentErrorAlert(title: "Save Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func applyShadowIfNeeded(
+        _ result: CapturedRegionResult,
+        includeShadow: Bool
+    ) -> CapturedRegionResult {
+        guard includeShadow,
+              let shadowedImage = ImageEncoder.addingShadow(to: result.cgImage, scale: result.scale) else {
+            return result
+        }
+        let scale = max(1.0, result.scale)
+        let logicalSize = CGSize(
+            width: CGFloat(shadowedImage.width) / scale,
+            height: CGFloat(shadowedImage.height) / scale
+        )
+        return CapturedRegionResult(
+            cgImage: shadowedImage,
+            logicalSize: logicalSize,
+            scale: scale
+        )
+    }
+
+    private func playShutterSound() {
+        let shutterPath = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif"
+        if FileManager.default.fileExists(atPath: shutterPath),
+           let sound = NSSound(contentsOfFile: shutterPath, byReference: true) {
+            sound.play()
+            return
+        }
+        NSSound(named: NSSound.Name("Tink"))?.play()
+    }
+
+    private func presentPermissionAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Screen Recording Permission Required"
+        alert.informativeText = """
+        Allow SnapScreen in System Settings → Privacy & Security → Screen & System Audio Recording, then press ⌘⇧X to capture. If SnapScreen already appears checked after an update, choose "Reset & Open Settings".
+        """
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Reset & Open Settings")
+        alert.addButton(withTitle: "Cancel")
+
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            ScreenCaptureService.openScreenRecordingSettings()
+        } else if response == .alertSecondButtonReturn {
+            Task { @MainActor [weak self] in
+                await self?.permissionsManager.resetAndRequestPermissions()
+            }
+        }
+    }
+
+    private func presentStalePermissionClearedAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Re-enable Screen Recording After Update"
+        alert.informativeText = """
+        SnapScreen cleared the stale Screen Recording entry from the previous build. Enable SnapScreen in System Settings → Privacy & Security → Screen & System Audio Recording to resume capturing.
+        """
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Later")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            ScreenCaptureService.openScreenRecordingSettings()
+        }
+    }
+
+    private func presentErrorAlert(title: String, message: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func defaultFilename() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        return "SnapScreen-\(formatter.string(from: Date())).png"
+    }
+}

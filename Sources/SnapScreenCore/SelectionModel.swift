@@ -1,0 +1,521 @@
+import CoreGraphics
+import Foundation
+
+public enum SelectionHandle: CaseIterable, Sendable, Equatable {
+    case topLeft
+    case top
+    case topRight
+    case right
+    case bottomRight
+    case bottom
+    case bottomLeft
+    case left
+
+    public var isCorner: Bool {
+        switch self {
+        case .topLeft, .topRight, .bottomRight, .bottomLeft:
+            return true
+        case .top, .right, .bottom, .left:
+            return false
+        }
+    }
+
+    public func position(in rect: CGRect) -> CGPoint {
+        switch self {
+        case .topLeft:     return CGPoint(x: rect.minX, y: rect.maxY)
+        case .top:         return CGPoint(x: rect.midX, y: rect.maxY)
+        case .topRight:    return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .right:       return CGPoint(x: rect.maxX, y: rect.midY)
+        case .bottomRight: return CGPoint(x: rect.maxX, y: rect.minY)
+        case .bottom:      return CGPoint(x: rect.midX, y: rect.minY)
+        case .bottomLeft:  return CGPoint(x: rect.minX, y: rect.minY)
+        case .left:        return CGPoint(x: rect.minX, y: rect.midY)
+        }
+    }
+}
+
+public enum SelectionHitZone: Sendable, Equatable {
+    case handle(SelectionHandle)
+    case inside
+    case outside
+}
+
+public enum SelectionPhase: Sendable, Equatable {
+    case idle
+    case creating
+    case adjusting
+    case moving
+    case resizing(SelectionHandle)
+}
+
+/// Pure state machine for interactive rectangular area & window selection, supporting:
+/// - Click (without dragging past `dragThreshold`) on a hovered window to select it
+/// - Click-and-drag to create a freeform region (with Shift for 1:1 square, Space to reposition)
+/// - Post-selection modification via 8 corner/edge resize handles, interior dragging,
+///   edge-perimeter grabbing, and keyboard fine-tuning (nudge / resize)
+/// Operates in AppKit global screen coordinates (origin bottom-left, Y upward).
+public struct SelectionModel: Sendable, Equatable {
+    public static let defaultMinimumDimension: CGFloat = 3.0
+    public static let defaultDragThreshold: CGFloat = 4.0
+
+    public let minimumDimension: CGFloat
+    public let dragThreshold: CGFloat
+    public private(set) var phase: SelectionPhase = .idle
+
+    // Creation & click-vs-drag state
+    public private(set) var anchorPoint: CGPoint = .zero
+    public private(set) var rawEndPoint: CGPoint = .zero
+    public private(set) var isSquareConstrained: Bool = false
+    public private(set) var isRepositioning: Bool = false
+    private var lastRepositionPointer: CGPoint = .zero
+    private var pendingClickWindowRect: CGRect?
+    private var hasExceededDragThreshold: Bool = false
+
+    // Adjusting / moving / resizing state
+    private var committedRect: CGRect?
+    private var interactionInitialRect: CGRect = .zero
+    private var interactionStartPointer: CGPoint = .zero
+    private var activeResizePointer: CGPoint = .zero
+
+    public init(
+        minimumDimension: CGFloat = SelectionModel.defaultMinimumDimension,
+        dragThreshold: CGFloat = SelectionModel.defaultDragThreshold
+    ) {
+        self.minimumDimension = minimumDimension
+        self.dragThreshold = dragThreshold
+    }
+
+    /// True while a mouse drag is actively creating, moving, or resizing a selection.
+    public var isDragging: Bool {
+        switch phase {
+        case .creating, .moving, .resizing:
+            return true
+        case .idle, .adjusting:
+            return false
+        }
+    }
+
+    /// True during mouseDown over a hovered window before the pointer has moved past `dragThreshold`.
+    public var isPendingWindowClick: Bool {
+        phase == .creating && !hasExceededDragThreshold && pendingClickWindowRect != nil
+    }
+
+    /// True when the magnifier loupe should be shown to assist pixel-accurate placement.
+    public var shouldShowMagnifier: Bool {
+        switch phase {
+        case .idle, .creating, .resizing:
+            return true
+        case .adjusting, .moving:
+            return false
+        }
+    }
+
+    /// The current active selection rectangle in AppKit global coordinates, if any.
+    public var selectionRect: CGRect? {
+        switch phase {
+        case .idle:
+            return nil
+        case .creating:
+            if isPendingWindowClick {
+                return nil
+            }
+            return computeCreatingRect()
+        case .adjusting, .moving:
+            return committedRect
+        case .resizing(let handle):
+            return computeResizedRect(
+                initialRect: interactionInitialRect,
+                handle: handle,
+                pointer: activeResizePointer,
+                constrainAspect: isSquareConstrained
+            )
+        }
+    }
+
+    // MARK: - Hit Testing
+
+    /// Hit-tests `point` against the current selection's handles, edges, interior, or exterior.
+    public func hitTest(
+        point: CGPoint,
+        handleTolerance: CGFloat = 9.0,
+        edgeTolerance: CGFloat = 5.0
+    ) -> SelectionHitZone {
+        guard let rect = selectionRect, phase == .adjusting else {
+            return .outside
+        }
+
+        // Priority 1: Corner handles (always grabbable even on small boxes)
+        let corners: [SelectionHandle] = [.topLeft, .topRight, .bottomRight, .bottomLeft]
+        for corner in corners {
+            let pos = corner.position(in: rect)
+            if abs(point.x - pos.x) <= handleTolerance && abs(point.y - pos.y) <= handleTolerance {
+                return .handle(corner)
+            }
+        }
+
+        // Priority 2: Midpoint edge handles
+        let midpoints: [SelectionHandle] = [.top, .right, .bottom, .left]
+        for midpoint in midpoints {
+            let pos = midpoint.position(in: rect)
+            if abs(point.x - pos.x) <= handleTolerance && abs(point.y - pos.y) <= handleTolerance {
+                return .handle(midpoint)
+            }
+        }
+
+        // Priority 3: Entire perimeter lines for effortless edge grabbing
+        if point.x >= rect.minX - edgeTolerance && point.x <= rect.maxX + edgeTolerance {
+            if abs(point.y - rect.maxY) <= edgeTolerance { return .handle(.top) }
+            if abs(point.y - rect.minY) <= edgeTolerance { return .handle(.bottom) }
+        }
+        if point.y >= rect.minY - edgeTolerance && point.y <= rect.maxY + edgeTolerance {
+            if abs(point.x - rect.minX) <= edgeTolerance { return .handle(.left) }
+            if abs(point.x - rect.maxX) <= edgeTolerance { return .handle(.right) }
+        }
+
+        // Priority 4: Interior (drag to move)
+        if rect.contains(point) {
+            return .inside
+        }
+
+        return .outside
+    }
+
+    // MARK: - Pointer Lifecycle
+
+    /// Begins creating, clicking a window, moving, or resizing depending on current phase and hit-test zone.
+    public mutating func beginInteraction(
+        at point: CGPoint,
+        hoveredWindowRect: CGRect? = nil,
+        shiftPressed: Bool = false,
+        handleTolerance: CGFloat = 9.0,
+        edgeTolerance: CGFloat = 5.0
+    ) {
+        switch phase {
+        case .idle, .creating, .moving, .resizing:
+            beginDrag(at: point, hoveredWindowRect: hoveredWindowRect, shiftPressed: shiftPressed)
+
+        case .adjusting:
+            guard let currentRect = committedRect else {
+                beginDrag(at: point, hoveredWindowRect: hoveredWindowRect, shiftPressed: shiftPressed)
+                return
+            }
+
+            switch hitTest(point: point, handleTolerance: handleTolerance, edgeTolerance: edgeTolerance) {
+            case .handle(let handle):
+                phase = .resizing(handle)
+                interactionInitialRect = currentRect
+                interactionStartPointer = point
+                activeResizePointer = point
+                isSquareConstrained = shiftPressed
+                pendingClickWindowRect = nil
+                hasExceededDragThreshold = false
+
+            case .inside:
+                phase = .moving
+                interactionInitialRect = currentRect
+                interactionStartPointer = point
+                pendingClickWindowRect = nil
+                hasExceededDragThreshold = false
+
+            case .outside:
+                beginDrag(at: point, hoveredWindowRect: hoveredWindowRect, shiftPressed: shiftPressed)
+            }
+        }
+    }
+
+    /// Starts a fresh rectangular selection drag (or potential window click) at `point`.
+    public mutating func beginDrag(
+        at point: CGPoint,
+        hoveredWindowRect: CGRect? = nil,
+        shiftPressed: Bool = false
+    ) {
+        phase = .creating
+        committedRect = nil
+        anchorPoint = point
+        rawEndPoint = point
+        isSquareConstrained = shiftPressed
+        isRepositioning = false
+        lastRepositionPointer = point
+        pendingClickWindowRect = hoveredWindowRect?.standardized
+        hasExceededDragThreshold = false
+    }
+
+    public mutating func updateDrag(
+        to point: CGPoint,
+        shiftPressed: Bool,
+        spacePressed: Bool
+    ) {
+        switch phase {
+        case .creating:
+            isSquareConstrained = shiftPressed
+
+            if !hasExceededDragThreshold {
+                let distance = hypot(point.x - anchorPoint.x, point.y - anchorPoint.y)
+                if distance >= dragThreshold {
+                    hasExceededDragThreshold = true
+                    pendingClickWindowRect = nil
+                }
+            }
+
+            if spacePressed {
+                if !isRepositioning {
+                    isRepositioning = true
+                    lastRepositionPointer = point
+                } else {
+                    let dx = point.x - lastRepositionPointer.x
+                    let dy = point.y - lastRepositionPointer.y
+                    anchorPoint.x += dx
+                    anchorPoint.y += dy
+                    rawEndPoint.x += dx
+                    rawEndPoint.y += dy
+                    lastRepositionPointer = point
+                }
+            } else {
+                isRepositioning = false
+                rawEndPoint = point
+            }
+
+        case .moving:
+            let dx = point.x - interactionStartPointer.x
+            let dy = point.y - interactionStartPointer.y
+            committedRect = interactionInitialRect.offsetBy(dx: dx, dy: dy)
+
+        case .resizing:
+            isSquareConstrained = shiftPressed
+            activeResizePointer = point
+
+        case .idle, .adjusting:
+            break
+        }
+    }
+
+    public mutating func updateModifiers(
+        shiftPressed: Bool,
+        spacePressed: Bool,
+        pointer: CGPoint
+    ) {
+        switch phase {
+        case .creating:
+            isSquareConstrained = shiftPressed
+            if spacePressed && !isRepositioning {
+                isRepositioning = true
+                lastRepositionPointer = pointer
+            } else if !spacePressed && isRepositioning {
+                isRepositioning = false
+            }
+
+        case .resizing:
+            isSquareConstrained = shiftPressed
+
+        case .idle, .adjusting, .moving:
+            break
+        }
+    }
+
+    /// Completes the active pointer drag or click:
+    /// - Click (distance < `dragThreshold`) on a hovered window selects that window into `.adjusting`
+    /// - Dragging a region >= `minimumDimension` enters `.adjusting`
+    /// - Tiny click on empty desktop returns to `.idle`
+    @discardableResult
+    public mutating func endInteraction() -> SelectionPhase {
+        switch phase {
+        case .creating:
+            let clickedWindow = (!hasExceededDragThreshold) ? pendingClickWindowRect : nil
+            pendingClickWindowRect = nil
+            hasExceededDragThreshold = false
+            isRepositioning = false
+            isSquareConstrained = false
+
+            if let windowRect = clickedWindow,
+               windowRect.width >= minimumDimension,
+               windowRect.height >= minimumDimension {
+                committedRect = windowRect
+                phase = .adjusting
+            } else {
+                let rect = computeCreatingRect()
+                if rect.width >= minimumDimension, rect.height >= minimumDimension {
+                    committedRect = rect
+                    phase = .adjusting
+                } else {
+                    reset()
+                }
+            }
+
+        case .moving:
+            phase = .adjusting
+
+        case .resizing(let handle):
+            let resized = computeResizedRect(
+                initialRect: interactionInitialRect,
+                handle: handle,
+                pointer: activeResizePointer,
+                constrainAspect: isSquareConstrained
+            )
+            isSquareConstrained = false
+            if resized.width >= minimumDimension, resized.height >= minimumDimension {
+                committedRect = resized
+            } else {
+                committedRect = interactionInitialRect
+            }
+            phase = .adjusting
+
+        case .idle, .adjusting:
+            break
+        }
+        return phase
+    }
+
+    /// Immediate finish helper (returns current selection if valid and resets state).
+    public mutating func finishDrag() -> CGRect? {
+        defer { reset() }
+        guard let rect = selectionRect else { return nil }
+        guard rect.width >= minimumDimension, rect.height >= minimumDimension else {
+            return nil
+        }
+        return rect
+    }
+
+    /// Confirms the placed selection during `.adjusting` mode.
+    public func confirmSelection() -> CGRect? {
+        guard phase == .adjusting, let rect = committedRect else { return nil }
+        guard rect.width >= minimumDimension, rect.height >= minimumDimension else {
+            return nil
+        }
+        return rect
+    }
+
+    // MARK: - Keyboard Precision Adjustments
+
+    /// Translates the selection by `(dx, dy)` points in AppKit coordinates while in `.adjusting` mode.
+    public mutating func nudge(dx: CGFloat, dy: CGFloat) {
+        guard phase == .adjusting, let rect = committedRect else { return }
+        committedRect = rect.offsetBy(dx: dx, dy: dy)
+    }
+
+    /// Adjusts selection dimensions while keeping the top-left corner anchored (AppKit Y-up).
+    public mutating func resizeBy(dWidth: CGFloat, dHeight: CGFloat) {
+        guard phase == .adjusting, let rect = committedRect else { return }
+        let newWidth = max(minimumDimension, rect.width + dWidth)
+        let newHeight = max(minimumDimension, rect.height + dHeight)
+        let topY = rect.maxY
+        committedRect = CGRect(
+            x: rect.minX,
+            y: topY - newHeight,
+            width: newWidth,
+            height: newHeight
+        )
+    }
+
+    public mutating func reset() {
+        phase = .idle
+        anchorPoint = .zero
+        rawEndPoint = .zero
+        isSquareConstrained = false
+        isRepositioning = false
+        lastRepositionPointer = .zero
+        pendingClickWindowRect = nil
+        hasExceededDragThreshold = false
+        committedRect = nil
+        interactionInitialRect = .zero
+        interactionStartPointer = .zero
+        activeResizePointer = .zero
+    }
+
+    // MARK: - Private Geometry
+
+    private func computeCreatingRect() -> CGRect {
+        let endPoint: CGPoint
+        if isSquareConstrained {
+            let dx = rawEndPoint.x - anchorPoint.x
+            let dy = rawEndPoint.y - anchorPoint.y
+            let side = max(abs(dx), abs(dy))
+            let signX: CGFloat = dx >= 0 ? 1 : -1
+            let signY: CGFloat = dy >= 0 ? 1 : -1
+            endPoint = CGPoint(
+                x: anchorPoint.x + signX * side,
+                y: anchorPoint.y + signY * side
+            )
+        } else {
+            endPoint = rawEndPoint
+        }
+
+        return CGRect(
+            x: min(anchorPoint.x, endPoint.x),
+            y: min(anchorPoint.y, endPoint.y),
+            width: abs(endPoint.x - anchorPoint.x),
+            height: abs(endPoint.y - anchorPoint.y)
+        )
+    }
+
+    private func computeResizedRect(
+        initialRect r: CGRect,
+        handle: SelectionHandle,
+        pointer: CGPoint,
+        constrainAspect: Bool
+    ) -> CGRect {
+        switch handle {
+        case .left:
+            return CGRect(
+                x: min(pointer.x, r.maxX),
+                y: r.minY,
+                width: abs(r.maxX - pointer.x),
+                height: r.height
+            )
+        case .right:
+            return CGRect(
+                x: min(r.minX, pointer.x),
+                y: r.minY,
+                width: abs(pointer.x - r.minX),
+                height: r.height
+            )
+        case .top:
+            return CGRect(
+                x: r.minX,
+                y: min(r.minY, pointer.y),
+                width: r.width,
+                height: abs(pointer.y - r.minY)
+            )
+        case .bottom:
+            return CGRect(
+                x: r.minX,
+                y: min(pointer.y, r.maxY),
+                width: r.width,
+                height: abs(r.maxY - pointer.y)
+            )
+
+        case .topLeft, .topRight, .bottomRight, .bottomLeft:
+            let fixed: CGPoint
+            switch handle {
+            case .topLeft:     fixed = CGPoint(x: r.maxX, y: r.minY)
+            case .topRight:    fixed = CGPoint(x: r.minX, y: r.minY)
+            case .bottomRight: fixed = CGPoint(x: r.minX, y: r.maxY)
+            case .bottomLeft:  fixed = CGPoint(x: r.maxX, y: r.maxY)
+            default:           fixed = r.origin
+            }
+
+            var moving = pointer
+            if constrainAspect, r.width > 0, r.height > 0 {
+                let aspect = r.width / r.height
+                let dx = pointer.x - fixed.x
+                let dy = pointer.y - fixed.y
+                let signX: CGFloat = dx >= 0 ? 1 : -1
+                let signY: CGFloat = dy >= 0 ? 1 : -1
+
+                let absW = abs(dx)
+                let absH = abs(dy)
+                if absW / aspect >= absH {
+                    moving = CGPoint(x: fixed.x + signX * absW, y: fixed.y + signY * (absW / aspect))
+                } else {
+                    moving = CGPoint(x: fixed.x + signX * (absH * aspect), y: fixed.y + signY * absH)
+                }
+            }
+
+            return CGRect(
+                x: min(fixed.x, moving.x),
+                y: min(fixed.y, moving.y),
+                width: abs(moving.x - fixed.x),
+                height: abs(moving.y - fixed.y)
+            )
+        }
+    }
+}

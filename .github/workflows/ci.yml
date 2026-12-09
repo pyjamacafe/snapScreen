@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build signed app bundle
+        run: |
+          ./scripts/build-app.sh
+          ./build/SnapScreen.app/Contents/MacOS/SnapScreen --version
+          codesign --verify --deep --strict --verbose=2 build/SnapScreen.app
