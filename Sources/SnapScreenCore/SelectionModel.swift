@@ -1,6 +1,38 @@
 import CoreGraphics
 import Foundation
 
+public struct AspectRatioPreset: Sendable, Equatable, Hashable {
+    public let title: String
+    public let subtitle: String
+    public let widthRatio: CGFloat
+    public let heightRatio: CGFloat
+
+    public var ratio: CGFloat {
+        widthRatio / heightRatio
+    }
+
+    public init(title: String, subtitle: String, widthRatio: CGFloat, heightRatio: CGFloat) {
+        self.title = title
+        self.subtitle = subtitle
+        self.widthRatio = widthRatio
+        self.heightRatio = heightRatio
+    }
+
+    public func matches(ratio otherRatio: CGFloat, tolerance: CGFloat = 0.005) -> Bool {
+        abs(ratio - otherRatio) <= tolerance
+    }
+
+    public static let standardPresets: [AspectRatioPreset] = [
+        AspectRatioPreset(title: "16:9", subtitle: "Widescreen", widthRatio: 16, heightRatio: 9),
+        AspectRatioPreset(title: "16:10", subtitle: "Display", widthRatio: 16, heightRatio: 10),
+        AspectRatioPreset(title: "4:3", subtitle: "Classic", widthRatio: 4, heightRatio: 3),
+        AspectRatioPreset(title: "3:2", subtitle: "Photo", widthRatio: 3, heightRatio: 2),
+        AspectRatioPreset(title: "1:1", subtitle: "Square", widthRatio: 1, heightRatio: 1),
+        AspectRatioPreset(title: "4:5", subtitle: "Portrait", widthRatio: 4, heightRatio: 5),
+        AspectRatioPreset(title: "9:16", subtitle: "Vertical", widthRatio: 9, heightRatio: 16)
+    ]
+}
+
 public enum SelectionHandle: CaseIterable, Sendable, Equatable {
     case topLeft
     case top
@@ -157,6 +189,26 @@ public struct SelectionModel: Sendable, Equatable {
         } else {
             lockedAspectRatio = nil
         }
+    }
+
+    /// Locks the selection to an explicit aspect ratio (`width / height`) and immediately resizes
+    /// the current `.adjusting` rectangle cleanly to match it (anchored at the top-left vertex).
+    public mutating func lockToAspectRatio(_ ratio: CGFloat, within bounds: CGRect? = nil) {
+        guard ratio > 0 else { return }
+        lockedAspectRatio = ratio
+        guard phase == .adjusting, let rect = committedRect else { return }
+
+        let targetWidth: CGFloat
+        let targetHeight: CGFloat
+        if ratio >= 1.0 {
+            targetWidth = max(minimumDimension, rect.width)
+            targetHeight = max(minimumDimension, targetWidth / ratio)
+        } else {
+            targetHeight = max(minimumDimension, rect.height)
+            targetWidth = max(minimumDimension, targetHeight * ratio)
+        }
+
+        applyExplicitSize(width: targetWidth, height: targetHeight, within: bounds)
     }
 
     /// Sets an explicit width (in AppKit points) while in `.adjusting` mode.

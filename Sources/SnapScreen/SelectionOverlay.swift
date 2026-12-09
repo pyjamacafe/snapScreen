@@ -92,7 +92,8 @@ final class SelectionOverlayController {
         self.resolutionBar = SelectionResolutionBar(
             onCommitWidth: { [weak self] widthPx in self?.applyEditedWidthPixels(widthPx) },
             onCommitHeight: { [weak self] heightPx in self?.applyEditedHeightPixels(heightPx) },
-            onToggleLock: { [weak self] in self?.toggleAspectRatioLock() }
+            onToggleLock: { [weak self] in self?.toggleAspectRatioLock() },
+            onSelectPreset: { [weak self] preset in self?.applyAspectRatioPreset(preset) }
         )
 
         installMonitors()
@@ -126,6 +127,13 @@ final class SelectionOverlayController {
 
     func toggleAspectRatioLock() {
         selectionModel.toggleAspectRatioLock()
+        updateControlsVisibilityAndPositions()
+        refreshAllViews()
+    }
+
+    func applyAspectRatioPreset(_ preset: AspectRatioPreset) {
+        guard let currentRect = selectionModel.selectionRect else { return }
+        selectionModel.lockToAspectRatio(preset.ratio, within: clampBounds(for: currentRect))
         updateControlsVisibilityAndPositions()
         refreshAllViews()
     }
@@ -467,7 +475,7 @@ final class SelectionOverlayController {
         resolutionBar.update(
             widthPixels: dims.width,
             heightPixels: dims.height,
-            isLocked: selectionModel.isAspectRatioLocked
+            lockedAspectRatio: selectionModel.lockedAspectRatio
         )
         resolutionBar.frame = NSRect(x: floor(x), y: floor(y), width: barSize.width, height: barSize.height)
         resolutionBar.isHidden = false
@@ -507,6 +515,10 @@ final class SelectionOverlayController {
     }
 
     private func handleLocalKeyEvent(_ event: NSEvent) -> NSEvent? {
+        if let resolutionBar, resolutionBar.isShowingPresetMenu {
+            return event
+        }
+
         if let resolutionBar, resolutionBar.isEditingText {
             switch event.type {
             case .keyDown:
@@ -749,7 +761,9 @@ private final class SelectionOverlayPanel: NSPanel {
         isOpaque = true
         backgroundColor = .black
         hasShadow = false
-        level = .screenSaver
+        // Stay above Menu Bar (24), Status Bar (25), Dock (20), and fullscreen apps,
+        // while keeping strictly below popUpMenu (101) so NSMenu popups always appear in front.
+        level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue - 1)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         ignoresMouseEvents = false
         acceptsMouseMovedEvents = true

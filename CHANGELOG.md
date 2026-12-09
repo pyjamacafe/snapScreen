@@ -2,6 +2,10 @@
 
 All notable changes to SnapScreen are documented in this file.
 
+## [1.2.0] - 2026-12-09
+
+- Added long-press (and right-click) aspect ratio preset menu on the lock button (`16:9`, `16:10`, `4:3`, `3:2`, `1:1`, `4:5`, `9:16`) that immediately snaps and locks the selection to the chosen ratio
+
 ## [1.1.0] - 2026-12-09
 
 - Added editable pixel resolution pill (`W × H`) at the top-left vertex of the selection with an aspect-ratio lock (`🔒`) across text edits, corner/edge handle drags, `⌥ + Arrow` resizing, and new region selections

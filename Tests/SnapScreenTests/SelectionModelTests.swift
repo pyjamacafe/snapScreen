@@ -257,4 +257,38 @@ struct SelectionModelTests {
         #expect(abs((model.selectionRect?.width ?? 0) - 500) < 0.01)
         #expect(abs((model.selectionRect?.height ?? 0) - 270) < 0.01)
     }
+
+    @Test("Applies preset aspect ratios cleanly for landscape, square, and portrait selections within bounds")
+    func aspectRatioPresets() throws {
+        let screenBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        var model = SelectionModel()
+
+        // Start with 800x600 selection (top-left at 100, 800)
+        model.beginInteraction(at: CGPoint(x: 100, y: 200))
+        model.updateDrag(to: CGPoint(x: 900, y: 800), shiftPressed: false, spacePressed: false)
+        model.endInteraction()
+
+        // Apply 16:9 landscape preset -> keeps width 800, sets height 450
+        let preset16x9 = try #require(AspectRatioPreset.standardPresets.first { $0.title == "16:9" })
+        model.lockToAspectRatio(preset16x9.ratio, within: screenBounds)
+        #expect(model.isAspectRatioLocked == true)
+        #expect(preset16x9.matches(ratio: model.lockedAspectRatio ?? 0))
+        #expect(abs((model.selectionRect?.width ?? 0) - 800) < 0.01)
+        #expect(abs((model.selectionRect?.height ?? 0) - 450) < 0.01)
+
+        // Apply 9:16 portrait preset -> keeps height 450, sets width 253.125
+        let preset9x16 = try #require(AspectRatioPreset.standardPresets.first { $0.title == "9:16" })
+        model.lockToAspectRatio(preset9x16.ratio, within: screenBounds)
+        #expect(preset9x16.matches(ratio: model.lockedAspectRatio ?? 0))
+        #expect(abs((model.selectionRect?.height ?? 0) - 450) < 0.01)
+        #expect(abs((model.selectionRect?.width ?? 0) - (450 * 9.0 / 16.0)) < 0.01)
+
+        // Apply 1:1 square preset -> matches 1:1 ratio and stays inside screen bounds
+        let preset1x1 = try #require(AspectRatioPreset.standardPresets.first { $0.title == "1:1" })
+        model.lockToAspectRatio(preset1x1.ratio, within: screenBounds)
+        #expect(preset1x1.matches(ratio: model.lockedAspectRatio ?? 0))
+        let square = try #require(model.selectionRect)
+        #expect(abs(square.width - square.height) < 0.01)
+        #expect(screenBounds.contains(square))
+    }
 }
