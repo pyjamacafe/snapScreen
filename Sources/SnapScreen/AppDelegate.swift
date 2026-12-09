@@ -459,34 +459,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .cancelled:
             return
 
-        case .copyToClipboard(let appKitRect, let includeShadow):
+        case .copyToClipboard(let appKitRect, let includeShadow, let annotations):
             do {
                 let extracted = try ScreenCaptureService.extractRegion(
                     appKitRect: appKitRect,
                     from: snapshots
                 )
-                let finalResult = applyShadowIfNeeded(extracted, includeShadow: includeShadow)
-                let saved = try ClipboardService.copyToClipboard(
-                    cgImage: finalResult.cgImage,
-                    logicalSize: finalResult.logicalSize,
-                    scale: finalResult.scale
+                let annotated = applyAnnotationsIfNeeded(
+                    extracted,
+                    selectionAppKitRect: appKitRect,
+                    annotations: annotations
                 )
-                lastCapture = saved
-                flashSuccessIcon()
-                if preferences.playCaptureSound {
-                    playShutterSound()
-                }
+                let finalResult = applyShadowIfNeeded(annotated, includeShadow: includeShadow)
+                deliverCopyResult(finalResult)
             } catch {
                 presentErrorAlert(title: "Screenshot Failed", message: error.localizedDescription)
             }
 
-        case .saveToFile(let appKitRect, let includeShadow):
+        case .saveToFile(let appKitRect, let includeShadow, let annotations):
             do {
                 let extracted = try ScreenCaptureService.extractRegion(
                     appKitRect: appKitRect,
                     from: snapshots
                 )
-                let finalResult = applyShadowIfNeeded(extracted, includeShadow: includeShadow)
+                let annotated = applyAnnotationsIfNeeded(
+                    extracted,
+                    selectionAppKitRect: appKitRect,
+                    annotations: annotations
+                )
+                let finalResult = applyShadowIfNeeded(annotated, includeShadow: includeShadow)
                 deliverSaveResult(finalResult)
             } catch {
                 presentErrorAlert(title: "Save Failed", message: error.localizedDescription)
@@ -556,6 +557,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             presentErrorAlert(title: "Save Failed", message: error.localizedDescription)
         }
+    }
+
+    private func applyAnnotationsIfNeeded(
+        _ result: CapturedRegionResult,
+        selectionAppKitRect: CGRect,
+        annotations: [AnnotationItem]
+    ) -> CapturedRegionResult {
+        guard !annotations.isEmpty,
+              let rendered = AnnotationRenderer.renderExportImage(
+                  baseImage: result.cgImage,
+                  selectionAppKitRect: selectionAppKitRect,
+                  scale: result.scale,
+                  annotations: annotations
+              ) else {
+            return result
+        }
+        return CapturedRegionResult(
+            cgImage: rendered,
+            logicalSize: result.logicalSize,
+            scale: result.scale
+        )
     }
 
     private func applyShadowIfNeeded(

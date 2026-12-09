@@ -1,29 +1,57 @@
 import AppKit
+import SnapScreenCore
 
 @MainActor
 final class SelectionActionToolbar: NSView {
-    static let preferredSize = NSSize(width: 207, height: 38)
+    static let preferredSize = NSSize(width: 526, height: 38)
 
+    private let onSelectTool: (AnnotationTool) -> Void
+    private let onUndo: () -> Void
+    private let onRedo: () -> Void
     private let onCancel: () -> Void
     private let onToggleShadow: () -> Void
     private let onScrollCapture: () -> Void
     private let onSave: () -> Void
     private let onCopy: () -> Void
+
+    private var toolButtons: [AnnotationTool: ToolbarPillButton] = [:]
+    private var undoButton: ToolbarPillButton?
+    private var redoButton: ToolbarPillButton?
     private var shadowButton: ToolbarPillButton?
 
-    var isShadowEnabled: Bool = false {
+    var selectedTool: AnnotationTool? = nil {
         didSet {
-            shadowButton?.isActive = isShadowEnabled
+            for (tool, button) in toolButtons {
+                button.isActive = (tool == selectedTool)
+            }
         }
     }
 
+    var canUndo: Bool = false {
+        didSet { undoButton?.isButtonEnabled = canUndo }
+    }
+
+    var canRedo: Bool = false {
+        didSet { redoButton?.isButtonEnabled = canRedo }
+    }
+
+    var isShadowEnabled: Bool = false {
+        didSet { shadowButton?.isActive = isShadowEnabled }
+    }
+
     init(
+        onSelectTool: @escaping (AnnotationTool) -> Void,
+        onUndo: @escaping () -> Void,
+        onRedo: @escaping () -> Void,
         onCancel: @escaping () -> Void,
         onToggleShadow: @escaping () -> Void,
         onScrollCapture: @escaping () -> Void,
         onSave: @escaping () -> Void,
         onCopy: @escaping () -> Void
     ) {
+        self.onSelectTool = onSelectTool
+        self.onUndo = onUndo
+        self.onRedo = onRedo
         self.onCancel = onCancel
         self.onToggleShadow = onToggleShadow
         self.onScrollCapture = onScrollCapture
@@ -49,7 +77,7 @@ final class SelectionActionToolbar: NSView {
         NSCursor.arrow.set()
     }
 
-    // Absorb mouse events so clicks inside toolbar padding never start a new drag on the overlay behind it.
+    // Absorb mouse events so clicks inside toolbar padding never start a drag on the overlay behind it.
     override func mouseDown(with event: NSEvent) {}
     override func mouseDragged(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {}
@@ -75,14 +103,85 @@ final class SelectionActionToolbar: NSView {
         backdrop.wantsLayer = true
         backdrop.layer?.cornerRadius = 11
         backdrop.layer?.masksToBounds = true
-        backdrop.layer?.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 0.88).cgColor
+        backdrop.layer?.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 0.90).cgColor
         backdrop.layer?.borderWidth = 1.0
         backdrop.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         addSubview(backdrop)
 
-        // Cancel button
+        var x: CGFloat = 6
+        let btnY: CGFloat = 5
+        let btnH: CGFloat = 28
+        let toolW: CGFloat = 28
+        let gap: CGFloat = 2
+
+        // 1. Annotation tools
+        let toolSpecs: [(AnnotationTool, String)] = [
+            (.rectangle, "rectangle"),
+            (.ellipse, "circle"),
+            (.arrow, "arrow.up.right"),
+            (.line, "line.diagonal"),
+            (.pen, "pencil.tip"),
+            (.highlighter, "highlighter"),
+            (.mosaic, "checkerboard.rectangle"),
+            (.text, "textformat"),
+            (.stepNumber, "1.circle")
+        ]
+
+        for (tool, symbol) in toolSpecs {
+            let btn = ToolbarPillButton(
+                frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
+                symbolName: symbol,
+                accessibilityLabel: tool.displayName,
+                style: .toggle,
+                toolTip: tool.displayName,
+                action: { [weak self] in self?.onSelectTool(tool) }
+            )
+            btn.isActive = (tool == selectedTool)
+            toolButtons[tool] = btn
+            backdrop.addSubview(btn)
+            x += toolW + gap
+        }
+
+        // Divider 1
+        x += 3
+        backdrop.addSubview(makeDivider(x: x))
+        x += 6
+
+        // 2. Undo & Redo
+        let undoBtn = ToolbarPillButton(
+            frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
+            symbolName: "arrow.uturn.backward",
+            accessibilityLabel: "Undo",
+            style: .secondary,
+            toolTip: "Undo (⌘Z)",
+            action: onUndo
+        )
+        undoBtn.isButtonEnabled = canUndo
+        self.undoButton = undoBtn
+        backdrop.addSubview(undoBtn)
+        x += toolW + gap
+
+        let redoBtn = ToolbarPillButton(
+            frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
+            symbolName: "arrow.uturn.forward",
+            accessibilityLabel: "Redo",
+            style: .secondary,
+            toolTip: "Redo (⇧⌘Z)",
+            action: onRedo
+        )
+        redoBtn.isButtonEnabled = canRedo
+        self.redoButton = redoBtn
+        backdrop.addSubview(redoBtn)
+        x += toolW + gap
+
+        // Divider 2
+        x += 3
+        backdrop.addSubview(makeDivider(x: x))
+        x += 6
+
+        // 3. Cancel, Shadow, Scroll, Save, Copy
         let cancelBtn = ToolbarPillButton(
-            frame: NSRect(x: 6, y: 5, width: 32, height: 28),
+            frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
             symbolName: "xmark",
             accessibilityLabel: "Cancel",
             style: .destructiveSubtle,
@@ -90,15 +189,13 @@ final class SelectionActionToolbar: NSView {
             action: onCancel
         )
         backdrop.addSubview(cancelBtn)
+        x += toolW + gap
 
-        backdrop.addSubview(makeDivider(x: 43))
-
-        // Shadow toggle button (Option key)
         let shadowSymbol = NSImage(systemSymbolName: "shadow", accessibilityDescription: nil) != nil
             ? "shadow"
             : "square.filled.on.square"
         let shadowBtn = ToolbarPillButton(
-            frame: NSRect(x: 49, y: 5, width: 32, height: 28),
+            frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
             symbolName: shadowSymbol,
             accessibilityLabel: "Toggle Shadow",
             style: .toggle,
@@ -108,10 +205,10 @@ final class SelectionActionToolbar: NSView {
         shadowBtn.isActive = isShadowEnabled
         self.shadowButton = shadowBtn
         backdrop.addSubview(shadowBtn)
+        x += toolW + gap
 
-        // Scroll capture button (icon only)
         let scrollBtn = ToolbarPillButton(
-            frame: NSRect(x: 85, y: 5, width: 32, height: 28),
+            frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
             symbolName: "arrow.up.and.down.square",
             accessibilityLabel: "Scroll Capture",
             style: .secondary,
@@ -119,12 +216,10 @@ final class SelectionActionToolbar: NSView {
             action: onScrollCapture
         )
         backdrop.addSubview(scrollBtn)
+        x += toolW + gap
 
-        backdrop.addSubview(makeDivider(x: 122))
-
-        // Save button (icon only)
         let saveBtn = ToolbarPillButton(
-            frame: NSRect(x: 128, y: 5, width: 32, height: 28),
+            frame: NSRect(x: x, y: btnY, width: toolW, height: btnH),
             symbolName: "square.and.arrow.down",
             accessibilityLabel: "Save",
             style: .secondary,
@@ -132,10 +227,10 @@ final class SelectionActionToolbar: NSView {
             action: onSave
         )
         backdrop.addSubview(saveBtn)
+        x += toolW + 4
 
-        // Primary Copy button (icon only)
         let copyBtn = ToolbarPillButton(
-            frame: NSRect(x: 165, y: 5, width: 36, height: 28),
+            frame: NSRect(x: x, y: btnY, width: 34, height: btnH),
             symbolName: "doc.on.clipboard",
             accessibilityLabel: "Copy",
             style: .primary,
@@ -143,6 +238,12 @@ final class SelectionActionToolbar: NSView {
             action: onCopy
         )
         backdrop.addSubview(copyBtn)
+        x += 34 + 6
+
+        // Match exact computed width seamlessly.
+        let finalWidth = x
+        frame.size = NSSize(width: finalWidth, height: 38)
+        backdrop.frame = bounds
     }
 
     private func makeDivider(x: CGFloat) -> NSView {
@@ -172,6 +273,10 @@ private final class ToolbarPillButton: NSView {
     private var isPressed = false { didSet { updateAppearance() } }
 
     var isActive: Bool = false {
+        didSet { updateAppearance() }
+    }
+
+    var isButtonEnabled: Bool = true {
         didSet { updateAppearance() }
     }
 
@@ -218,14 +323,15 @@ private final class ToolbarPillButton: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
+        addCursorRect(bounds, cursor: isButtonEnabled ? .pointingHand : .arrow)
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        NSCursor.pointingHand.set()
+        (isButtonEnabled ? NSCursor.pointingHand : NSCursor.arrow).set()
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isButtonEnabled else { return }
         isHovered = true
         NSCursor.pointingHand.set()
     }
@@ -236,15 +342,21 @@ private final class ToolbarPillButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isButtonEnabled else { return }
         isPressed = true
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard isButtonEnabled else { return }
         let local = convert(event.locationInWindow, from: nil)
         isPressed = bounds.contains(local)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard isButtonEnabled else {
+            isPressed = false
+            return
+        }
         let local = convert(event.locationInWindow, from: nil)
         let shouldFire = isPressed && bounds.contains(local)
         isPressed = false
@@ -255,7 +367,7 @@ private final class ToolbarPillButton: NSView {
 
     private func buildContent(symbolName: String, accessibilityLabel: String) {
         let symbolConfig = NSImage.SymbolConfiguration(
-            pointSize: style == .primary ? 13.5 : 13.0,
+            pointSize: style == .primary ? 13.0 : 12.5,
             weight: .semibold
         )
         guard let icon = NSImage(
@@ -278,6 +390,14 @@ private final class ToolbarPillButton: NSView {
     }
 
     private func updateAppearance() {
+        guard isButtonEnabled else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderColor = NSColor.clear.cgColor
+            layer?.borderWidth = 0
+            iconView?.contentTintColor = NSColor.white.withAlphaComponent(0.28)
+            return
+        }
+
         let background: NSColor
         var borderColor: NSColor = .clear
         var borderWidth: CGFloat = 0
@@ -310,7 +430,7 @@ private final class ToolbarPillButton: NSView {
                     : NSColor(calibratedRed: 0.06, green: 0.49, blue: 0.98, alpha: 0.36)
                 borderColor = NSColor(calibratedRed: 0.25, green: 0.65, blue: 1.0, alpha: 0.85)
                 borderWidth = 1.0
-                iconView?.contentTintColor = NSColor(calibratedRed: 0.45, green: 0.78, blue: 1.0, alpha: 1.0)
+                iconView?.contentTintColor = NSColor(calibratedRed: 0.48, green: 0.80, blue: 1.0, alpha: 1.0)
             } else {
                 if isPressed {
                     background = NSColor.white.withAlphaComponent(0.22)
@@ -319,7 +439,7 @@ private final class ToolbarPillButton: NSView {
                 } else {
                     background = .clear
                 }
-                iconView?.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+                iconView?.contentTintColor = NSColor.white.withAlphaComponent(0.82)
             }
 
         case .destructiveSubtle:

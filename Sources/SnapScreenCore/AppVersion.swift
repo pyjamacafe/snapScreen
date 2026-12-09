@@ -8,8 +8,8 @@ public enum VersionBumpKind: String, Sendable, CaseIterable {
 
 public struct AppVersion: Sendable, Equatable, CustomStringConvertible {
     // Synced automatically from root VERSION and BUILD_NUMBER files by scripts/bump-version.sh.
-    public static let fallbackMarketingVersion = "1.3.0"
-    public static let fallbackBuildNumber = "4"
+    public static let fallbackMarketingVersion = "1.4.0"
+    public static let fallbackBuildNumber = "5"
 
     public static let fallback = AppVersion(
         marketingVersion: fallbackMarketingVersion,

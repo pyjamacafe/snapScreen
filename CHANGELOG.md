@@ -2,6 +2,11 @@
 
 All notable changes to SnapScreen are documented in this file.
 
+## [1.4.0] - 2026-12-09
+
+- Added full Xnip-style **inline annotation suite** directly on the selection overlay: Rectangle, Ellipse, sculpted Arrow, Line, smooth Bézier Pen, translucent Highlighter, Pixelate/Mosaic redaction, inline Text editor, and auto-incrementing Numbered Step Callouts (`1`, `2`, `3`…)
+- Added contextual color (7 swatches) and stroke-size (S / M / L) sub-bar plus Undo / Redo (`⌘Z` / `⇧⌘Z`)
+
 ## [1.3.0] - 2026-12-09
 
 - Added Xnip-style **Scrolling Capture** (`arrow.up.and.down.square` button on the floating toolbar) with pass-through cutout framing, live growing preview sidebar, right-edge scrollbar exclusion, and sticky header/footer overlap stitching (requires no extra permissions)
