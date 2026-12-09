@@ -10,7 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusMenu = NSMenu()
     private let hotKeyManager = HotKeyManager()
     private let overlayController = SelectionOverlayController()
-    private let toastController = CaptureToastController()
+    private let scrollCaptureController = ScrollCaptureController()
     private let preferences = Preferences.shared
     private let permissionsManager = PermissionsManager.shared
     private let updateManager = UpdateManager()
@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotKeyManager.unregister()
         overlayController.cancel()
-        toastController.dismissImmediately()
+        scrollCaptureController.cancel()
     }
 
     private func configureUpdaterAndPermissions() {
@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.synchronize()
         hotKeyManager.unregister()
         overlayController.cancel()
-        toastController.dismissImmediately()
+        scrollCaptureController.cancel()
     }
 
     // MARK: - Status Bar Setup
@@ -234,15 +234,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         soundItem.state = preferences.playCaptureSound ? .on : .off
         statusMenu.addItem(soundItem)
 
-        let toastItem = NSMenuItem(
-            title: "Show Copy Confirmation",
-            action: #selector(toggleCopyToastClicked),
-            keyEquivalent: ""
-        )
-        toastItem.target = self
-        toastItem.state = preferences.showCopyToast ? .on : .off
-        statusMenu.addItem(toastItem)
-
         if Bundle.main.bundleURL.pathExtension == "app" {
             let launchAtLoginItem = NSMenuItem(
                 title: "Launch at Login",
@@ -347,9 +338,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try ClipboardService.copyToClipboard(screenshot: lastCapture)
             flashSuccessIcon()
-            if preferences.showCopyToast {
-                toastController.showCopiedToast(screenshot: lastCapture)
-            }
         } catch {
             presentErrorAlert(title: "Clipboard Error", message: error.localizedDescription)
         }
@@ -386,10 +374,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleCaptureSoundClicked() {
         preferences.playCaptureSound.toggle()
-    }
-
-    @objc private func toggleCopyToastClicked() {
-        preferences.showCopyToast.toggle()
     }
 
     @objc private func hideMenubarIconClicked() {
@@ -431,6 +415,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Capture Orchestration
 
     func startAreaCapture() {
+        if scrollCaptureController.isActive {
+            scrollCaptureController.finishAndCopy()
+            return
+        }
         guard !overlayController.isActive, !isCapturing else { return }
 
         if !ScreenCaptureService.hasScreenRecordingPermission {
@@ -440,7 +428,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         permissionsManager.recordAuthorizedIfGranted()
-        toastController.dismissImmediately()
         isCapturing = true
 
         Task { @MainActor [weak self] in
@@ -489,12 +476,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if preferences.playCaptureSound {
                     playShutterSound()
                 }
-                if preferences.showCopyToast {
-                    toastController.showCopiedToast(
-                        screenshot: saved,
-                        near: CGPoint(x: appKitRect.midX, y: appKitRect.midY)
-                    )
-                }
             } catch {
                 presentErrorAlert(title: "Screenshot Failed", message: error.localizedDescription)
             }
@@ -506,23 +487,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     from: snapshots
                 )
                 let finalResult = applyShadowIfNeeded(extracted, includeShadow: includeShadow)
-                guard let pngData = ImageEncoder.pngData(
-                    from: finalResult.cgImage,
-                    scale: finalResult.scale
-                ) else {
-                    throw ClipboardError.encodingFailed
-                }
-                let screenshot = CapturedScreenshot(
-                    cgImage: finalResult.cgImage,
-                    logicalSize: finalResult.logicalSize,
-                    scale: finalResult.scale,
-                    pngData: pngData
-                )
-                lastCapture = screenshot
-                presentSavePanel(for: screenshot)
+                deliverSaveResult(finalResult)
             } catch {
                 presentErrorAlert(title: "Save Failed", message: error.localizedDescription)
             }
+
+        case .startScrollCapture(let appKitRect, let includeShadow):
+            startScrollCapture(of: appKitRect, includeShadow: includeShadow)
+        }
+    }
+
+    private func startScrollCapture(of appKitRect: CGRect, includeShadow: Bool) {
+        scrollCaptureController.begin(
+            regionAppKit: appKitRect,
+            includeShadow: includeShadow
+        ) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .cancelled:
+                return
+            case .copyToClipboard(let result, let finalShadow):
+                let finalResult = self.applyShadowIfNeeded(result, includeShadow: finalShadow)
+                self.deliverCopyResult(finalResult)
+            case .saveToFile(let result, let finalShadow):
+                let finalResult = self.applyShadowIfNeeded(result, includeShadow: finalShadow)
+                self.deliverSaveResult(finalResult)
+            case .failed(ScreenCaptureError.permissionDenied):
+                self.presentPermissionAlert()
+            case .failed(let error):
+                self.presentErrorAlert(title: "Scroll Capture Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func deliverCopyResult(_ result: CapturedRegionResult) {
+        do {
+            let saved = try ClipboardService.copyToClipboard(
+                cgImage: result.cgImage,
+                logicalSize: result.logicalSize,
+                scale: result.scale
+            )
+            lastCapture = saved
+            flashSuccessIcon()
+            if preferences.playCaptureSound {
+                playShutterSound()
+            }
+        } catch {
+            presentErrorAlert(title: "Screenshot Failed", message: error.localizedDescription)
+        }
+    }
+
+    private func deliverSaveResult(_ result: CapturedRegionResult) {
+        do {
+            guard let pngData = ImageEncoder.pngData(
+                from: result.cgImage,
+                scale: result.scale
+            ) else {
+                throw ClipboardError.encodingFailed
+            }
+            let screenshot = CapturedScreenshot(
+                cgImage: result.cgImage,
+                logicalSize: result.logicalSize,
+                scale: result.scale,
+                pngData: pngData
+            )
+            lastCapture = screenshot
+            presentSavePanel(for: screenshot)
+        } catch {
+            presentErrorAlert(title: "Save Failed", message: error.localizedDescription)
         }
     }
 

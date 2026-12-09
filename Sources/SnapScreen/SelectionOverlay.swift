@@ -4,6 +4,7 @@ import SnapScreenCore
 enum SelectionOverlayOutcome {
     case copyToClipboard(CGRect, includeShadow: Bool)
     case saveToFile(CGRect, includeShadow: Bool)
+    case startScrollCapture(CGRect, includeShadow: Bool)
     case cancelled
 }
 
@@ -83,6 +84,7 @@ final class SelectionOverlayController {
         let actionToolbar = SelectionActionToolbar(
             onCancel: { [weak self] in self?.cancel() },
             onToggleShadow: { [weak self] in self?.toggleShadow() },
+            onScrollCapture: { [weak self] in self?.confirmScrollCapture() },
             onSave: { [weak self] in self?.confirmSave() },
             onCopy: { [weak self] in self?.confirmCopy() }
         )
@@ -148,6 +150,12 @@ final class SelectionOverlayController {
         resolutionBar?.finishEditing(commit: true)
         guard let rect = selectionModel.confirmSelection() else { return }
         finish(with: .saveToFile(rect, includeShadow: includeShadow))
+    }
+
+    func confirmScrollCapture() {
+        resolutionBar?.finishEditing(commit: true)
+        guard let rect = selectionModel.confirmSelection() else { return }
+        finish(with: .startScrollCapture(rect, includeShadow: includeShadow))
     }
 
     // MARK: - Shared State for Overlay Views

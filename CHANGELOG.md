@@ -2,6 +2,11 @@
 
 All notable changes to SnapScreen are documented in this file.
 
+## [1.3.0] - 2026-12-09
+
+- Added Xnip-style **Scrolling Capture** (`arrow.up.and.down.square` button on the floating toolbar) with pass-through cutout framing, live growing preview sidebar, right-edge scrollbar exclusion, and sticky header/footer overlap stitching (requires no extra permissions)
+- Removed the floating post-capture notification toast
+
 ## [1.2.0] - 2026-12-09
 
 - Added long-press (and right-click) aspect ratio preset menu on the lock button (`16:9`, `16:10`, `4:3`, `3:2`, `1:1`, `4:5`, `9:16`) that immediately snaps and locks the selection to the chosen ratio

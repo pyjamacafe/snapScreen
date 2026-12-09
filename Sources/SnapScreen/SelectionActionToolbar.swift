@@ -2,10 +2,11 @@ import AppKit
 
 @MainActor
 final class SelectionActionToolbar: NSView {
-    static let preferredSize = NSSize(width: 171, height: 38)
+    static let preferredSize = NSSize(width: 207, height: 38)
 
     private let onCancel: () -> Void
     private let onToggleShadow: () -> Void
+    private let onScrollCapture: () -> Void
     private let onSave: () -> Void
     private let onCopy: () -> Void
     private var shadowButton: ToolbarPillButton?
@@ -19,11 +20,13 @@ final class SelectionActionToolbar: NSView {
     init(
         onCancel: @escaping () -> Void,
         onToggleShadow: @escaping () -> Void,
+        onScrollCapture: @escaping () -> Void,
         onSave: @escaping () -> Void,
         onCopy: @escaping () -> Void
     ) {
         self.onCancel = onCancel
         self.onToggleShadow = onToggleShadow
+        self.onScrollCapture = onScrollCapture
         self.onSave = onSave
         self.onCopy = onCopy
         super.init(frame: NSRect(origin: .zero, size: Self.preferredSize))
@@ -106,11 +109,22 @@ final class SelectionActionToolbar: NSView {
         self.shadowButton = shadowBtn
         backdrop.addSubview(shadowBtn)
 
-        backdrop.addSubview(makeDivider(x: 86))
+        // Scroll capture button (icon only)
+        let scrollBtn = ToolbarPillButton(
+            frame: NSRect(x: 85, y: 5, width: 32, height: 28),
+            symbolName: "arrow.up.and.down.square",
+            accessibilityLabel: "Scroll Capture",
+            style: .secondary,
+            toolTip: "Scroll Capture",
+            action: onScrollCapture
+        )
+        backdrop.addSubview(scrollBtn)
+
+        backdrop.addSubview(makeDivider(x: 122))
 
         // Save button (icon only)
         let saveBtn = ToolbarPillButton(
-            frame: NSRect(x: 92, y: 5, width: 32, height: 28),
+            frame: NSRect(x: 128, y: 5, width: 32, height: 28),
             symbolName: "square.and.arrow.down",
             accessibilityLabel: "Save",
             style: .secondary,
@@ -121,7 +135,7 @@ final class SelectionActionToolbar: NSView {
 
         // Primary Copy button (icon only)
         let copyBtn = ToolbarPillButton(
-            frame: NSRect(x: 129, y: 5, width: 36, height: 28),
+            frame: NSRect(x: 165, y: 5, width: 36, height: 28),
             symbolName: "doc.on.clipboard",
             accessibilityLabel: "Copy",
             style: .primary,

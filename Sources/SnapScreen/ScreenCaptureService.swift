@@ -40,6 +40,152 @@ struct CapturedRegionResult: @unchecked Sendable {
     let scale: CGFloat
 }
 
+/// Reuses pre-built `SCContentFilter` and `SCStreamConfiguration` objects for fast
+/// live scrolling frame captures (~8–10 fps) without re-enumerating shareable content each tick.
+final class LiveRegionCapturer: @unchecked Sendable {
+    private struct DisplayTarget {
+        let frameCG: CGRect
+        let intersectionCG: CGRect
+        let scale: CGFloat
+        let filter: SCContentFilter
+        let config: SCStreamConfiguration
+    }
+
+    private let selectionCG: CGRect
+    private let targets: [DisplayTarget]
+    let primaryScale: CGFloat
+
+    private init(selectionCG: CGRect, targets: [DisplayTarget]) {
+        self.selectionCG = selectionCG
+        self.targets = targets
+        self.primaryScale = targets.map(\.scale).max() ?? 1.0
+    }
+
+    static func prepare(appKitRect: CGRect) async throws -> LiveRegionCapturer {
+        let primaryDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let selectionCG = DisplayCoordinateConverter.appKitToCoreGraphics(
+            rect: appKitRect,
+            primaryDisplayHeight: primaryDisplayHeight
+        )
+
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+        } catch {
+            if ScreenCaptureService.isPermissionError(error) {
+                throw ScreenCaptureError.permissionDenied
+            }
+            throw ScreenCaptureError.captureFailed(error.localizedDescription)
+        }
+
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let ownApps = content.applications.filter { $0.processID == currentPID }
+
+        var targets: [DisplayTarget] = []
+        for display in content.displays {
+            let intersection = display.frame.intersection(selectionCG)
+            guard !intersection.isNull, !intersection.isEmpty else { continue }
+
+            let filter = SCContentFilter(
+                display: display,
+                excludingApplications: ownApps,
+                exceptingWindows: []
+            )
+            let filterInfo = SCShareableContent.info(for: filter)
+            let scale = max(1.0, CGFloat(filterInfo.pointPixelScale))
+
+            let config = SCStreamConfiguration()
+            config.width = max(1, Int((display.frame.width * scale).rounded()))
+            config.height = max(1, Int((display.frame.height * scale).rounded()))
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.scalesToFit = false
+            config.captureResolution = .best
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+
+            targets.append(
+                DisplayTarget(
+                    frameCG: display.frame,
+                    intersectionCG: intersection,
+                    scale: scale,
+                    filter: filter,
+                    config: config
+                )
+            )
+        }
+
+        guard !targets.isEmpty else {
+            throw ScreenCaptureError.noIntersectingDisplay
+        }
+
+        return LiveRegionCapturer(selectionCG: selectionCG, targets: targets)
+    }
+
+    func captureFrame() async throws -> CapturedRegionResult {
+        var tiles: [DisplayCaptureTile] = []
+        var scales: [CGFloat] = []
+
+        for target in targets {
+            let fullImage: CGImage
+            do {
+                fullImage = try await SCScreenshotManager.captureImage(
+                    contentFilter: target.filter,
+                    configuration: target.config
+                )
+            } catch {
+                if ScreenCaptureService.isPermissionError(error) {
+                    throw ScreenCaptureError.permissionDenied
+                }
+                throw ScreenCaptureError.captureFailed(error.localizedDescription)
+            }
+
+            guard let cropped = ImageEncoder.cropDisplayImage(
+                fullImage,
+                displayFrameCG: target.frameCG,
+                selectionCG: selectionCG
+            ) else {
+                continue
+            }
+
+            let actualScale = target.frameCG.width > 0
+                ? max(1.0, CGFloat(fullImage.width) / target.frameCG.width)
+                : target.scale
+            tiles.append(DisplayCaptureTile(image: cropped, frameCG: target.intersectionCG))
+            scales.append(actualScale)
+        }
+
+        guard !tiles.isEmpty else {
+            throw ScreenCaptureError.captureFailed("Could not crop live scroll frame.")
+        }
+
+        if tiles.count == 1 {
+            return CapturedRegionResult(
+                cgImage: tiles[0].image,
+                logicalSize: tiles[0].frameCG.size,
+                scale: scales[0]
+            )
+        }
+
+        let maxScale = scales.max() ?? 1.0
+        guard let composited = ImageEncoder.compositeTiles(
+            tiles,
+            selectionCG: selectionCG,
+            targetScale: maxScale
+        ) else {
+            throw ScreenCaptureError.captureFailed("Could not composite multi-display scroll frame.")
+        }
+
+        return CapturedRegionResult(
+            cgImage: composited,
+            logicalSize: selectionCG.size,
+            scale: maxScale
+        )
+    }
+}
+
 enum ScreenCaptureService {
     static var hasScreenRecordingPermission: Bool {
         CGPreflightScreenCaptureAccess()
@@ -263,7 +409,7 @@ enum ScreenCaptureService {
         )
     }
 
-    private static func isPermissionError(_ error: Error) -> Bool {
+    static func isPermissionError(_ error: Error) -> Bool {
         let nsError = error as NSError
         if nsError.domain == SCStreamErrorDomain,
            nsError.code == SCStreamError.userDeclined.rawValue {
